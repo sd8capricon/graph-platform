@@ -41,7 +41,8 @@ one of the three ways below.
 #### 1. `appsettings.Development.json` (default for local development)
 
 This file is **gitignored**, so it is the normal place for the development connection string. Copy the
-five values straight out of the repository-root `.env`, which the Python services read:
+five values from an existing deployment environment file such as the gitignored `docker/.env`
+(copied from `docker/.env.example`), which the Compose services read:
 
 ```json
 {

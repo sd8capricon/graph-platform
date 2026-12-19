@@ -250,7 +250,11 @@ class _FakeRepository:
         self.queries.append(query)
         return [query]
 
-
+    async def delete_graph(self, graph_name):
+        self.graphs.discard(graph_name)
+        query = f"drop_graph:{graph_name}"
+        self.queries.append(query)
+        return query
 
     async def commit(self):
         return None
@@ -647,8 +651,378 @@ async def test_stages_skip_a_job_of_the_other_kind():
     await engine.dispose()
 
 
+async def test_extract_ontology_zero_pending_files_dispatches_graph_construction():
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        await _seed_job(session, knowledge_base_state=None)
+        await session.commit()
+
+        publish = _RecordingPublisher()
+        await extract_ontology(session, publish, "job-1")
+
+        assert publish.calls == [(CONSTRUCT_GRAPH_TASK_NAME, ["job-1"])]
+        job = await IndexJobStore(session).get_job("job-1")
+        assert job.graph_dispatched is True
+
+    await engine.dispose()
+
+
+async def test_extract_entities_releases_the_fan_in_claim_if_publish_fails():
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        await _seed_job(session, knowledge_base_state=None)
+        store = IndexJobStore(session)
+        file_row = await store.create_file("job-1", "file-1")
+        await session.commit()
+
+        def failing_publish(*args):
+            raise ConnectionError("broker unavailable")
+
+        with pytest.raises(ConnectionError):
+            await extract_entities(session, failing_publish, "job-1", file_row)
+
+        job = await store.get_job("job-1")
+        assert job.processed_files == 1
+        assert job.graph_dispatched is False
+
+        publish = _RecordingPublisher()
+        await extract_entities(session, publish, "job-1", file_row)
+        assert publish.calls == [(CONSTRUCT_GRAPH_TASK_NAME, ["job-1"])]
+        assert (await store.get_job("job-1")).graph_dispatched is True
+
+    await engine.dispose()
+
+
+async def test_construct_graph_merges_nodes_from_every_file_before_relationships():
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        await _seed_job(session, knowledge_base_state=None)
+        await _seed_file(session, file_id="file-a", storage_key="k/a")
+        await _seed_file(session, file_id="file-b", storage_key="k/b")
+        store = IndexJobStore(session)
+        file_a = await store.create_file("job-1", "file-a")
+        file_b = await store.create_file("job-1", "file-b")
+        await session.commit()
+
+        schema = {
+            "labels": [
+                {"name": "Driver", "properties": {}},
+                {"name": "Team", "properties": {}},
+            ],
+            "relationships": [{"name": "RACED_FOR", "properties": {}}],
+            "triplets": [
+                {"source": "Driver", "relationship": "RACED_FOR", "target": "Team"}
+            ],
+        }
+        node_only = {
+            "id": "kb-1",
+            "name": "demo",
+            "schema": schema,
+            "nodes": [
+                {"id": "d1", "label": "Driver", "properties": {}},
+                {"id": "t1", "label": "Team", "properties": {}},
+            ],
+            "relationships": [],
+        }
+        edge_only = {
+            "id": "kb-1",
+            "name": "demo",
+            "schema": schema,
+            "nodes": [],
+            "relationships": [
+                {"source_id": "d1", "target_id": "t1", "label": "RACED_FOR"}
+            ],
+        }
+
+        class OrderedRepository(_FakeRepository):
+            async def merge_node(self, graph_name, label, properties, *, knowledge_base_id=None):
+                self.queries.append(f"node:{properties['id']}")
+                return "node"
+
+            async def merge_relationship(
+                self, graph_name, source, target, label, properties, *, knowledge_base_id=None
+            ):
+                self.queries.append(f"edge:{source}->{target}")
+                return "edge"
+
+        repository = OrderedRepository()
+        storage = _FakeStorage(
+            {
+                "k/a": json.dumps(node_only).encode("utf-8"),
+                "k/b": json.dumps(edge_only).encode("utf-8"),
+            }
+        )
+        await extract_entities(session, lambda *a: None, "job-1", file_a)
+        await extract_entities(session, lambda *a: None, "job-1", file_b)
+        publish = _RecordingPublisher()
+        await construct_graph(
+            session, publish, "job-1", repository=repository, storage=storage
+        )
+
+        node_indexes = [
+            i for i, q in enumerate(repository.queries) if q.startswith("node:")
+        ]
+        edge_indexes = [
+            i for i, q in enumerate(repository.queries) if q.startswith("edge:")
+        ]
+        assert node_indexes and edge_indexes
+        assert max(node_indexes) < min(edge_indexes)
+        assert publish.calls == [(EMBED_NODES_TASK_NAME, ["job-1", "0"])]
+
+    await engine.dispose()
+
+
+async def test_resolve_embedding_model_falls_back_to_api_model_config_row():
+    from common.models.model_config import ModelConfig
+    from ingestion_worker.config import resolve_embedding_model_for_job
+
+    engine = await _engine()
+    db_model_id = "11111111-2222-4333-8444-555555555555"
+    async with AsyncSession(engine) as session:
+        session.add(
+            ModelConfig(
+                id=db_model_id,
+                organization_id="org-1",
+                display_name="API embedding",
+                name="text-embedding-3-small",
+                provider="openai",
+                connection_string=None,
+                auth_mode="api_key",
+                type=["embedding"],
+                api_key="db-key",
+                embedding_dimension=3,
+                reasoning_effort=None,
+            )
+        )
+        await session.commit()
+        job = SimpleNamespace(organization_id="org-1", embedding_model_id=db_model_id)
+
+        model = await resolve_embedding_model_for_job(session, job)
+
+        assert model.id == db_model_id
+        assert model.embedding_dimension == 3
+        assert model.api_key is not None and model.api_key.get_secret_value() == "db-key"
+
+    await engine.dispose()
+
+
+async def test_fail_job_marks_file_rows_failed_with_the_job_error(monkeypatch):
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        await _seed_job(session, knowledge_base_state="indexing")
+        store = IndexJobStore(session)
+        file_row = await store.create_file("job-1", "file-1")
+        await session.commit()
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _fake_open_job_resources():
+        async with AsyncSession(engine) as session:
+            yield session, None
+
+    @asynccontextmanager
+    async def _fake_open_cache_invalidator():
+        yield None
+
+    monkeypatch.setattr("ingestion_worker.db.open_job_resources", _fake_open_job_resources)
+    monkeypatch.setattr(
+        "ingestion_worker.cache.open_cache_invalidator", _fake_open_cache_invalidator
+    )
+    await fail_job("job-1", "terminal boom")
+
+    async with AsyncSession(engine) as session:
+        store = IndexJobStore(session)
+        rows = await store.list_files("job-1")
+        assert rows[0].id == file_row
+        assert rows[0].status == "failed"
+        assert rows[0].attempts == 1
+        assert rows[0].error == "terminal boom"
+        job = await store.get_job("job-1")
+        assert job.status == "failed"
+        assert job.failed_files == 1
+        assert (await store.read_knowledge_base("kb-1")).state == "failed"
+
+    await engine.dispose()
+
+
 def test_entry_task_name_maps_each_job_kind():
     assert entry_task_name("publish") == EXTRACT_ONTOLOGY_TASK_NAME
     assert entry_task_name("unpublish") == UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME
     with pytest.raises(ValueError, match="unknown index job kind"):
         entry_task_name("reindex")
+
+
+async def test_f1_reference_payload_completes_the_worker_dag_and_replays_idempotently():
+    from pathlib import Path
+
+    f1_path = Path(__file__).resolve().parents[3] / "dummy_data" / "f1_kb.json"
+    raw = f1_path.read_bytes()
+    payload = json.loads(raw)
+    node_count = len(payload["nodes"])
+    relationship_count = len(payload["relationships"])
+
+    class CountingRepository(_FakeRepository):
+        def __init__(self):
+            super().__init__()
+            self.nodes = []
+            self.edges = []
+
+        async def merge_node(self, graph_name, label, properties, *, knowledge_base_id=None):
+            self.nodes.append((label, dict(properties)))
+            return await super().merge_node(
+                graph_name, label, properties, knowledge_base_id=knowledge_base_id
+            )
+
+        async def merge_relationship(
+            self, graph_name, source, target, label, properties, *, knowledge_base_id=None
+        ):
+            self.edges.append((source, target, label, dict(properties)))
+            return await super().merge_relationship(
+                graph_name,
+                source,
+                target,
+                label,
+                properties,
+                knowledge_base_id=knowledge_base_id,
+            )
+
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        await _seed_job(session, knowledge_base_state="indexing")
+        await _seed_file(session, file_id="f1-file", storage_key="k/f1")
+        store = IndexJobStore(session)
+        file_row = await store.create_file("job-1", "f1-file")
+        await session.commit()
+
+        storage = _FakeStorage({"k/f1": raw})
+        repository = CountingRepository()
+        publish = _RecordingPublisher()
+
+        await extract_entities(session, publish, "job-1", file_row)
+        assert publish.calls == [(CONSTRUCT_GRAPH_TASK_NAME, ["job-1"])]
+        publish.calls.clear()
+        await construct_graph(
+            session, publish, "job-1", repository=repository, storage=storage
+        )
+        assert publish.calls == [(EMBED_NODES_TASK_NAME, ["job-1", "0"])]
+        await embed_nodes(session, publish, "job-1", "0", storage=storage)
+
+        schema_rows = {
+            row.name: row
+            for row in (await session.execute(select(GraphSchemaRegistry))).scalars().all()
+        }
+        assert set(schema_rows) == {"Driver", "Team", "RACED_FOR"}
+        assert schema_rows["RACED_FOR"].source_label == "Driver"
+        assert schema_rows["RACED_FOR"].target_label == "Team"
+        assert schema_rows["Driver"].properties == ["name", "nationality"]
+        assert schema_rows["Team"].properties == ["country", "name"]
+        assert schema_rows["RACED_FOR"].properties == ["relationship_id", "season"]
+
+        node_rows = (
+            (await session.execute(select(NodeEmbedding))).scalars().all()
+        )
+        assert len(node_rows) == node_count
+        assert len({row.node_id for row in node_rows}) == node_count
+        assert all(row.embedding_model_id == EMBEDDING_MODEL_ID for row in node_rows)
+        assert all(row.embedding == [0.1, 0.2, 0.3] for row in node_rows)
+        assert len(repository.nodes) == node_count
+        assert len(repository.edges) == relationship_count
+
+        job = await store.get_job("job-1")
+        assert job.status == "completed"
+        assert (await store.read_knowledge_base("kb-1")).state == "published"
+
+        # Replaying the graph/embedding stages must not duplicate rows or reopen the job.
+        await construct_graph(
+            session, publish, "job-1", repository=repository, storage=storage
+        )
+        await embed_nodes(session, publish, "job-1", "0", storage=storage)
+        assert len(
+            (await session.execute(select(GraphSchemaRegistry))).scalars().all()
+        ) == 3
+        assert len(
+            (await session.execute(select(NodeEmbedding))).scalars().all()
+        ) == node_count
+        assert (await store.get_job("job-1")).status == "completed"
+
+    await engine.dispose()
+
+
+async def test_cleanup_job_releases_deleted_knowledge_base_after_api_rows_are_gone():
+    from ingestion_worker.cleanup_store import CleanupJobStore
+    from ingestion_worker.models.cleanup_job import CleanupJob
+    from ingestion_worker.stages import run_cleanup_job
+
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        repository = _FakeRepository()
+        await _publish_demo_knowledge_base(session, repository)
+        # The API already deleted its KB row; only the FK-free cleanup row survives.
+        await session.execute(
+            insert(CleanupJob).values(
+                id="cleanup-1",
+                organization_id="org-1",
+                knowledge_base_id="kb-1",
+                graph_name="demo_graph",
+                kind="knowledge_base",
+                status="running",
+                created_at=datetime.now(UTC),
+                started_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+        repository.queries.clear()
+
+        await run_cleanup_job(session, lambda *a: None, "cleanup-1", repository=repository)
+
+        assert repository.queries == ["release kb-1"]
+        assert (await session.execute(select(NodeEmbedding))).scalars().all() == []
+        assert (await session.execute(select(GraphSchemaRegistry))).scalars().all() == []
+        cleanup = await CleanupJobStore(session).get_job("cleanup-1")
+        assert cleanup.status == "completed"
+        assert cleanup.completed_at is not None
+
+        # Replay after completion is a no-op.
+        repository.queries.clear()
+        await run_cleanup_job(session, lambda *a: None, "cleanup-1", repository=repository)
+        assert repository.queries == []
+
+    await engine.dispose()
+
+
+async def test_cleanup_job_drops_deleted_organization_graph_and_side_tables():
+    from ingestion_worker.cleanup_store import CleanupJobStore
+    from ingestion_worker.models.cleanup_job import CleanupJob
+    from ingestion_worker.stages import run_cleanup_job
+
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        repository = _FakeRepository()
+        await _publish_demo_knowledge_base(session, repository)
+        await session.execute(
+            insert(CleanupJob).values(
+                id="cleanup-org",
+                organization_id="org-1",
+                knowledge_base_id=None,
+                graph_name="demo_graph",
+                kind="organization",
+                status="running",
+                created_at=datetime.now(UTC),
+                started_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+        repository.queries.clear()
+
+        await run_cleanup_job(
+            session, lambda *a: None, "cleanup-org", repository=repository
+        )
+
+        assert "drop_graph:demo_graph" in repository.queries
+        assert "demo_graph" not in repository.graphs
+        assert (await session.execute(select(NodeEmbedding))).scalars().all() == []
+        assert (await session.execute(select(GraphSchemaRegistry))).scalars().all() == []
+        assert (await CleanupJobStore(session).get_job("cleanup-org")).status == "completed"
+
+    await engine.dispose()

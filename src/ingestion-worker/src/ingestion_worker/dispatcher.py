@@ -58,10 +58,33 @@ async def dispatch_queued_jobs(
     return job_ids
 
 
+async def dispatch_cleanup_jobs(
+    session, publish, *, limit: int = DEFAULT_BATCH
+) -> list[str]:
+    """Claim queued API cleanup outbox rows, mark them running, commit, then publish."""
+    from ingestion_worker.cleanup_store import CleanupJobStore
+
+    store = CleanupJobStore(session)
+    cleanup_ids = await store.claim_queued_jobs(limit)
+    for cleanup_id in cleanup_ids:
+        await store.mark_job_running(cleanup_id)
+    await session.commit()
+
+    for cleanup_id in cleanup_ids:
+        publish(cleanup_id)
+    return cleanup_ids
+
+
 def _publish(job_id: str, kind: str) -> None:
     from ingestion_worker.stages import entry_task_name
 
     app.send_task(entry_task_name(kind), args=[job_id])
+
+
+def _publish_cleanup(cleanup_id: str) -> None:
+    from ingestion_worker.tasks import RUN_CLEANUP_JOB_TASK_NAME
+
+    app.send_task(RUN_CLEANUP_JOB_TASK_NAME, args=[cleanup_id])
 
 
 @app.task(name=DISPATCH_TASK_NAME)
@@ -76,10 +99,22 @@ def dispatch_task() -> int:
         async with open_cache_invalidator() as cache:
             async with open_job_resources() as (session, _repository):
                 job_ids = await dispatch_queued_jobs(session, _publish, cache=cache)
-                logger.info("dispatched %d queued ingestion job(s)", len(job_ids))
-                return len(job_ids)
+                cleanup_ids = await dispatch_cleanup_jobs(
+                    session, _publish_cleanup
+                )
+                logger.info(
+                    "dispatched %d queued ingestion job(s) and %d cleanup job(s)",
+                    len(job_ids),
+                    len(cleanup_ids),
+                )
+                return len(job_ids) + len(cleanup_ids)
 
     return asyncio.run(_run())
 
 
-__all__ = ["dispatch_queued_jobs", "dispatch_task", "DISPATCH_TASK_NAME"]
+__all__ = [
+    "dispatch_queued_jobs",
+    "dispatch_cleanup_jobs",
+    "dispatch_task",
+    "DISPATCH_TASK_NAME",
+]

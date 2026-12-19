@@ -1,6 +1,7 @@
 import os
 
 from psycopg import AsyncConnection
+from sqlalchemy.engine import URL
 
 
 def database_url() -> str:
@@ -13,10 +14,14 @@ def database_url() -> str:
     Returns:
         The SQLAlchemy async connection string.
     """
-    return (
-        f"postgresql+psycopg://{os.environ['PGUSER']}:{os.environ['PGPASSWORD']}"
-        f"@{os.environ['PGHOST']}:{os.environ['PGPORT']}/{os.environ['PGDATABASE']}"
-    )
+    return URL.create(
+        drivername="postgresql+psycopg",
+        username=os.environ["PGUSER"],
+        password=os.environ["PGPASSWORD"],
+        host=os.environ["PGHOST"],
+        port=int(os.environ["PGPORT"]),
+        database=os.environ["PGDATABASE"],
+    ).render_as_string(hide_password=False)
 
 
 async def create_connection() -> AsyncConnection:

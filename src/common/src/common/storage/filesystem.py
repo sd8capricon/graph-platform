@@ -64,6 +64,8 @@ class FileSystemStorage(StorageService):
             root: Directory holding every stored object. Relative paths resolve
                 against the working directory.
         """
+        if isinstance(root, str) and not root.strip():
+            raise ValueError("filesystem storage root must not be blank")
         self._root = Path(root).expanduser().resolve()
         self._objects = self._root / OBJECTS_DIR
         self._meta = self._root / META_DIR
@@ -234,41 +236,62 @@ class FileSystemStorage(StorageService):
         user_metadata = validate_metadata(metadata)
         temp = self._tmp / f"{uuid.uuid4().hex}.part"
         digest = hashlib.md5(usedforsecurity=False)
-        handle = await asyncio.to_thread(open, temp, "xb")
         try:
             try:
-                if isinstance(data, (bytes, bytearray, memoryview)):
-                    digest.update(data)
-                    await asyncio.to_thread(handle.write, data)
-                else:
-                    async for chunk in data:
-                        digest.update(chunk)
-                        await asyncio.to_thread(handle.write, chunk)
-                await asyncio.to_thread(handle.flush)
-                await asyncio.to_thread(os.fsync, handle.fileno())
-            finally:
-                await asyncio.to_thread(handle.close)
-            stat = await asyncio.to_thread(temp.stat)
-            await asyncio.to_thread(self._commit, temp, object_path)
-        finally:
-            await asyncio.to_thread(temp.unlink, missing_ok=True)
+                handle = await asyncio.to_thread(open, temp, "xb")
+            except OSError as exc:
+                raise StorageError(
+                    f"filesystem upload failed ({type(exc).__name__})"
+                ) from exc
+            try:
+                try:
+                    if isinstance(data, (bytes, bytearray, memoryview)):
+                        digest.update(data)
+                        await asyncio.to_thread(handle.write, data)
+                    else:
+                        async for chunk in data:
+                            digest.update(chunk)
+                            await asyncio.to_thread(handle.write, chunk)
+                    await asyncio.to_thread(handle.flush)
+                    await asyncio.to_thread(os.fsync, handle.fileno())
+                finally:
+                    await asyncio.to_thread(handle.close)
+                stat = await asyncio.to_thread(temp.stat)
+                await asyncio.to_thread(self._commit, temp, object_path)
+            except OSError as exc:
+                raise StorageError(
+                    f"filesystem upload failed ({type(exc).__name__})"
+                ) from exc
 
-        await asyncio.to_thread(
-            self._write_sidecar,
-            meta_path,
-            {
-                "content_type": content_type,
-                "metadata": user_metadata,
-                "etag": digest.hexdigest(),
-                "size": stat.st_size,
-                "mtime_ns": stat.st_mtime_ns,
-            },
-        )
-        return await asyncio.to_thread(self._metadata_sync, key, object_path, meta_path)
+            await asyncio.to_thread(
+                self._write_sidecar,
+                meta_path,
+                {
+                    "content_type": content_type,
+                    "metadata": user_metadata,
+                    "etag": digest.hexdigest(),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                },
+            )
+            return await asyncio.to_thread(
+                self._metadata_sync, key, object_path, meta_path
+            )
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem upload failed ({type(exc).__name__})"
+            ) from exc
+        finally:
+            try:
+                await asyncio.to_thread(temp.unlink, missing_ok=True)
+            except OSError:
+                pass
 
     async def download(
         self, key: str, *, chunk_size: int = DEFAULT_CHUNK_SIZE
     ) -> AsyncIterator[bytes]:
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than zero")
         object_path, _ = await asyncio.to_thread(self._paths, key)
         try:
             handle = await asyncio.to_thread(open, object_path, "rb")
@@ -278,24 +301,53 @@ class FileSystemStorage(StorageService):
             # Windows reports opening a directory as PermissionError.
             if await asyncio.to_thread(object_path.is_dir):
                 raise StorageObjectNotFoundError(key) from None
-            raise
+            raise StorageError(
+                "filesystem download failed (PermissionError)"
+            ) from None
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem download failed ({type(exc).__name__})"
+            ) from None
         try:
             while chunk := await asyncio.to_thread(handle.read, chunk_size):
                 yield chunk
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem download failed ({type(exc).__name__})"
+            ) from None
         finally:
-            await asyncio.to_thread(handle.close)
+            try:
+                await asyncio.to_thread(handle.close)
+            except OSError:
+                pass
 
     async def delete(self, key: str) -> bool:
         object_path, meta_path = await asyncio.to_thread(self._paths, key)
-        return await asyncio.to_thread(self._delete_sync, object_path, meta_path)
+        try:
+            return await asyncio.to_thread(self._delete_sync, object_path, meta_path)
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem delete failed ({type(exc).__name__})"
+            ) from None
 
     async def exists(self, key: str) -> bool:
         object_path, _ = await asyncio.to_thread(self._paths, key)
-        return await asyncio.to_thread(object_path.is_file)
+        try:
+            return await asyncio.to_thread(object_path.is_file)
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem exists failed ({type(exc).__name__})"
+            ) from None
 
     async def list(self, prefix: str = "") -> AsyncIterator[ObjectMetadata]:
         validate_prefix(prefix)
-        for key in await asyncio.to_thread(self._list_keys_sync, prefix):
+        try:
+            keys = await asyncio.to_thread(self._list_keys_sync, prefix)
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem list failed ({type(exc).__name__})"
+            ) from None
+        for key in keys:
             try:
                 yield await self.get_metadata(key)
             except StorageObjectNotFoundError:
@@ -303,7 +355,14 @@ class FileSystemStorage(StorageService):
 
     async def get_metadata(self, key: str) -> ObjectMetadata:
         object_path, meta_path = await asyncio.to_thread(self._paths, key)
-        return await asyncio.to_thread(self._metadata_sync, key, object_path, meta_path)
+        try:
+            return await asyncio.to_thread(
+                self._metadata_sync, key, object_path, meta_path
+            )
+        except OSError as exc:
+            raise StorageError(
+                f"filesystem metadata read failed ({type(exc).__name__})"
+            ) from None
 
 
 __all__ = ["FileSystemStorage"]

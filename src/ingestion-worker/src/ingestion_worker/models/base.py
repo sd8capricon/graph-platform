@@ -25,6 +25,7 @@ def create_job_tables(bind, *, include_knowledge_base: bool = False) -> None:
     async engine, call it via
     `await conn.run_sync(lambda c: create_job_tables(c, ...))`.
     """
+    from ingestion_worker.models.cleanup_job import CleanupJob  # noqa: F401
     from ingestion_worker.models.index_file import IndexFile  # noqa: F401
     from ingestion_worker.models.index_job import IndexJob  # noqa: F401
 
@@ -33,6 +34,7 @@ def create_job_tables(bind, *, include_knowledge_base: bool = False) -> None:
         from common.models.file import File
         from common.models.knowledge_base import KnowledgeBase
         from common.models.knowledge_base_file import KnowledgeBaseFile
+        from common.models.model_config import ModelConfig
 
         KnowledgeBase.metadata.create_all(
             bind,
@@ -40,6 +42,7 @@ def create_job_tables(bind, *, include_knowledge_base: bool = False) -> None:
                 KnowledgeBase.__table__,
                 File.__table__,
                 KnowledgeBaseFile.__table__,
+                ModelConfig.__table__,
             ],
         )
 

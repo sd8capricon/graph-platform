@@ -89,6 +89,12 @@ function addCrossFieldRules(value: ModelShape, ctx: z.RefinementCtx, requireApiK
         message: 'Reasoning effort does not apply to an embedding model.',
       })
     }
+  } else if (value.embeddingDimension != null) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['embeddingDimension'],
+      message: 'Only an embedding model may declare an embedding dimension.',
+    })
   }
 }
 

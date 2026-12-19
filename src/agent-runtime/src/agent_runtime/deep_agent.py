@@ -13,6 +13,13 @@ from agent_runtime.tools import GRAPH_TOOLS
 from common.schemas.model import Model
 
 
+def _require_chat_model(chat_model: Model | BaseChatModel | None) -> Model | BaseChatModel:
+    """Reject a missing chat model before litellm builds an opaque AttributeError."""
+    if chat_model is None:
+        raise ValueError("a chat model configuration is required")
+    return chat_model
+
+
 def build_deep_agent(
     chat_model: Model | BaseChatModel,
     *,
@@ -67,6 +74,7 @@ def build_deep_agent(
         The compiled agent graph. Invoke it with
         `await agent.ainvoke({"messages": [...]}, context=AgentContext(...))`.
     """
+    chat_model = _require_chat_model(chat_model)
     model = (
         chat_model
         if isinstance(chat_model, BaseChatModel)

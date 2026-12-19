@@ -247,3 +247,43 @@ async def test_ingest_knowledge_base_writes_graph_and_both_side_tables():
         assert {row.node_id for row in node_rows} == {"kb-1-d", "kb-1-t"}
 
     await engine.dispose()
+
+
+async def test_upsert_deduplicates_repeated_schema_and_node_records(monkeypatch):
+    calls = []
+
+    async def fake_compute(model, texts):
+        calls.append(list(texts))
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    monkeypatch.setattr(
+        "common.services.embedding_service.EmbeddingService.compute_embeddings",
+        fake_compute,
+    )
+    engine, session = await _session()
+    model = _embedding_model()
+    async with session:
+        schema_records = graph_schema_registry_records(
+            _demo_knowledge_base(), "g", "org-1"
+        )
+        await upsert_schema_registry(
+            session, [*schema_records, *schema_records], model=model
+        )
+        node_records = node_embedding_records(
+            _demo_knowledge_base(), "g", "org-1"
+        )
+        await upsert_node_embeddings(
+            session, [*node_records, *node_records], model=model
+        )
+        await session.commit()
+
+        assert len(calls[0]) == len(schema_records)
+        assert len(calls[1]) == len(node_records)
+        assert len(
+            (await session.execute(select(GraphSchemaRegistry))).scalars().all()
+        ) == len(schema_records)
+        assert len(
+            (await session.execute(select(NodeEmbedding))).scalars().all()
+        ) == len(node_records)
+
+    await engine.dispose()

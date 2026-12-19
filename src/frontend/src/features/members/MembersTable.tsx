@@ -27,6 +27,8 @@ const LAST_ADMIN = 'An organization must keep at least one Organization Admin.'
 
 interface MembersTableProps {
   members: MemberDto[]
+  /** Full-roster Organization Admin count; filtering the visible rows must not unlock the last admin. */
+  adminCount: number
   currentUserId: string | undefined
   canGovern: boolean
   onRoleChange: (member: MemberDto, role: OrganizationRole) => void
@@ -40,15 +42,12 @@ function initials(value: string): string {
 
 export function MembersTable({
   members,
+  adminCount,
   currentUserId,
   canGovern,
   onRoleChange,
   onRemove,
 }: MembersTableProps) {
-  const adminCount = members.filter(
-    (member) => member.role === OrganizationRole.OrganizationAdmin,
-  ).length
-
   // Mirrors the server's 409: the last admin can be neither demoted nor removed.
   const lockReason = (member: MemberDto): string | null => {
     if (!canGovern) return 'Only an Organization Admin can manage members.'

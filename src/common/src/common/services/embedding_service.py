@@ -51,6 +51,11 @@ class EmbeddingService:
 
         response = await litellm.aembedding(**call_kwargs)
         embeddings = [item["embedding"] for item in response.data]
+        if len(embeddings) != len(texts):
+            raise ValueError(
+                f"{model.identifier} returned {len(embeddings)} embeddings for "
+                f"{len(texts)} inputs"
+            )
 
         # The embedding columns are dimensionless (`vector`, no width) per
         # ADR-0003, so the database no longer rejects a wrong-width vector - it

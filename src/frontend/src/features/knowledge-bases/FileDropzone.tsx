@@ -58,6 +58,7 @@ export function FileDropzone({ onFiles, disabled = false }: FileDropzoneProps) {
         ref={inputRef}
         type="file"
         multiple
+        aria-label="Choose files"
         className="sr-only"
         disabled={disabled}
         onChange={(event) => accept(event.target.files)}

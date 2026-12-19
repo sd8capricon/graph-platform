@@ -106,6 +106,9 @@ export function usePublishKnowledgeBase(organizationId: string) {
         knowledgeBase,
       )
       void queryClient.invalidateQueries({
+        queryKey: qk.knowledgeBases.files(organizationId, knowledgeBase.id),
+      })
+      void queryClient.invalidateQueries({
         queryKey: qk.knowledgeBases.list(organizationId),
       })
     },
@@ -123,6 +126,9 @@ export function useUnpublishKnowledgeBase(organizationId: string) {
         qk.knowledgeBases.detail(organizationId, knowledgeBase.id),
         knowledgeBase,
       )
+      void queryClient.invalidateQueries({
+        queryKey: qk.knowledgeBases.files(organizationId, knowledgeBase.id),
+      })
       void queryClient.invalidateQueries({
         queryKey: qk.knowledgeBases.list(organizationId),
       })

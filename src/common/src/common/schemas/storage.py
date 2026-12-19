@@ -2,8 +2,9 @@ import os
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 STORAGE_PROVIDER_ENV = "STORAGE_PROVIDER"
 """Environment variable overriding `StorageSettings.provider` (e.g. in a container)."""
@@ -52,6 +53,13 @@ class FileSystemStorageSettings(BaseModel):
     """
 
     root: Path = Path("data/volumes/storage")
+
+    @field_validator("root", mode="before")
+    @classmethod
+    def reject_blank_root(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("filesystem root must not be blank")
+        return value
 
 
 class AzureBlobStorageSettings(BaseModel):
@@ -110,8 +118,8 @@ class AzureBlobStorageSettings(BaseModel):
         if isinstance(data, dict) and "connection_string_env" in data:
             data = dict(data)
             env_name = data.pop("connection_string_env")
-            if env_name:
-                data.setdefault("connection_string", os.environ.get(env_name))
+            if env_name and data.get("connection_string") is None:
+                data["connection_string"] = os.environ.get(env_name)
         return data
 
     def ensure_credentials(self) -> None:
@@ -126,19 +134,27 @@ class AzureBlobStorageSettings(BaseModel):
         Raises:
             ValueError: If a setting required by `auth_mode` is missing.
         """
-        if not self.container:
+        if not self.container or not self.container.strip():
             raise ValueError("azure_blob.container is required")
         if self.auth_mode == AzureBlobAuthMode.CONNECTION_STRING and not (
-            self.connection_string and self.connection_string.get_secret_value()
+            self.connection_string
+            and self.connection_string.get_secret_value().strip()
         ):
             raise ValueError(
                 "azure_blob.connection_string is required when auth_mode is "
                 "'connection_string' (set the variable named by connection_string_env)"
             )
-        if self.auth_mode == AzureBlobAuthMode.MANAGED_IDENTITY and not self.account_url:
-            raise ValueError(
-                "azure_blob.account_url is required when auth_mode is 'managed_identity'"
-            )
+        if self.auth_mode == AzureBlobAuthMode.MANAGED_IDENTITY:
+            if not self.account_url or not self.account_url.strip():
+                raise ValueError(
+                    "azure_blob.account_url is required when auth_mode is 'managed_identity'"
+                )
+            parsed = urlsplit(self.account_url.strip())
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError(
+                    "azure_blob.account_url must be an absolute http(s) URL when "
+                    "auth_mode is 'managed_identity'"
+                )
 
 
 class StorageSettings(BaseModel):

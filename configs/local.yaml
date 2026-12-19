@@ -44,8 +44,8 @@ redis:
 ingestion_worker:
   logging:
     log_level: "INFO" # DEBUG, INFO, WARNING, ERROR, CRITICAL (case-insensitive); default - INFO
-    log_output: "file" #stdout, file; default - stdout
-    log_file_path: "/Users/sd8capricon/Developer/projects/graph-platform/data/logs/ingestion-worker/app.log" # required when log_output is file, e.g. data/logs/ingestion-worker.log
+    log_output: "stdout" #stdout, file; default - stdout (use stdout in containers)
+    log_file_path: "" # required when log_output is file, e.g. data/logs/ingestion-worker/app.log
 
 agent_runtime:
   logging:

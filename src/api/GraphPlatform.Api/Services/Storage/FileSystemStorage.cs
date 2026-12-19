@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -82,31 +83,61 @@ public sealed class FileSystemStorage : IStorageService
         long mtimeNanoseconds;
         try
         {
-            await using (var file = OpenForWrite(temp))
+            FileStream file;
+            try
             {
-                etag = await CopyWithHashAsync(content, file, cancellationToken);
-                await file.FlushAsync(cancellationToken);
-                file.Flush(flushToDisk: true);
+                file = OpenForWrite(temp);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new StorageException(
+                    $"File system upload failed ({ex.GetType().Name}).",
+                    innerException: ex
+                );
             }
 
-            // Captured before the move: FileInfo loads its attributes lazily, from the path.
-            var staged = new FileInfo(temp);
-            size = staged.Length;
-            mtimeNanoseconds = ToUnixNanoseconds(staged.LastWriteTimeUtc);
-            Commit(temp, objectPath);
+            try
+            {
+                await using (file)
+                {
+                    etag = await CopyWithHashAsync(content, file, cancellationToken);
+                    try
+                    {
+                        await file.FlushAsync(cancellationToken);
+                        file.Flush(flushToDisk: true);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        throw new StorageException(
+                            $"File system upload failed ({ex.GetType().Name}).",
+                            innerException: ex
+                        );
+                    }
+                }
+
+                // Captured before the move: FileInfo loads its attributes lazily, from the path.
+                var staged = new FileInfo(temp);
+                size = staged.Length;
+                mtimeNanoseconds = ToUnixNanoseconds(staged.LastWriteTimeUtc);
+                Commit(temp, objectPath);
+            }
+            finally
+            {
+                TryDelete(temp);
+            }
+
+            await WriteSidecarAsync(
+                metaPath,
+                new Sidecar(options?.ContentType, metadata, etag, size, mtimeNanoseconds),
+                cancellationToken
+            );
+
+            return await GetMetadataAsync(key, cancellationToken);
         }
         finally
         {
             TryDelete(temp);
         }
-
-        await WriteSidecarAsync(
-            metaPath,
-            new Sidecar(options?.ContentType, metadata, etag, size, mtimeNanoseconds),
-            cancellationToken
-        );
-
-        return await GetMetadataAsync(key, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -116,39 +147,49 @@ public sealed class FileSystemStorage : IStorageService
     )
     {
         var (objectPath, _) = ResolvePaths(key);
-        FileStream stream;
         try
         {
-            stream = new FileStream(
-                objectPath,
-                new FileStreamOptions
-                {
-                    Mode = FileMode.Open,
-                    Access = FileAccess.Read,
-                    // Allow a concurrent replace/delete while this reader holds the old file.
-                    Share = FileShare.Read | FileShare.Delete,
-                    Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
-                    BufferSize = BufferSize,
-                }
-            );
-        }
-        catch (Exception ex)
-            when (ex is FileNotFoundException or DirectoryNotFoundException
-                || (ex is UnauthorizedAccessException && Directory.Exists(objectPath))
-            )
-        {
-            throw new StorageObjectNotFoundException(key);
-        }
+            FileStream stream;
+            try
+            {
+                stream = new FileStream(
+                    objectPath,
+                    new FileStreamOptions
+                    {
+                        Mode = FileMode.Open,
+                        Access = FileAccess.Read,
+                        // Allow a concurrent replace/delete while this reader holds the old file.
+                        Share = FileShare.Read | FileShare.Delete,
+                        Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+                        BufferSize = BufferSize,
+                    }
+                );
+            }
+            catch (Exception ex)
+                when (ex is FileNotFoundException or DirectoryNotFoundException
+                    || (ex is UnauthorizedAccessException && Directory.Exists(objectPath))
+                )
+            {
+                throw new StorageObjectNotFoundException(key);
+            }
 
-        try
-        {
-            var metadata = await GetMetadataAsync(key, cancellationToken);
-            return new StorageDownload(stream, metadata with { Size = stream.Length });
+            try
+            {
+                var metadata = await GetMetadataAsync(key, cancellationToken);
+                return new StorageDownload(stream, metadata with { Size = stream.Length });
+            }
+            catch
+            {
+                await stream.DisposeAsync();
+                throw;
+            }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            await stream.DisposeAsync();
-            throw;
+            throw new StorageException(
+                $"File system download failed ({ex.GetType().Name}).",
+                innerException: ex
+            );
         }
     }
 
@@ -156,24 +197,34 @@ public sealed class FileSystemStorage : IStorageService
     public Task<bool> DeleteAsync(string key, CancellationToken cancellationToken = default)
     {
         var (objectPath, metaPath) = ResolvePaths(key);
-        if (!File.Exists(objectPath))
-        {
-            return Task.FromResult(false);
-        }
-
         try
         {
-            File.Delete(objectPath);
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return Task.FromResult(false);
-        }
+            if (!File.Exists(objectPath))
+            {
+                return Task.FromResult(false);
+            }
 
-        TryDelete(metaPath);
-        Prune(Path.GetDirectoryName(objectPath)!, _objects);
-        Prune(Path.GetDirectoryName(metaPath)!, _meta);
-        return Task.FromResult(true);
+            try
+            {
+                File.Delete(objectPath);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return Task.FromResult(false);
+            }
+
+            TryDelete(metaPath);
+            Prune(Path.GetDirectoryName(objectPath)!, _objects);
+            Prune(Path.GetDirectoryName(metaPath)!, _meta);
+            return Task.FromResult(true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new StorageException(
+                $"File system delete failed ({ex.GetType().Name}).",
+                innerException: ex
+            );
+        }
     }
 
     /// <inheritdoc />
@@ -200,22 +251,33 @@ public sealed class FileSystemStorage : IStorageService
             yield break;
         }
 
-        var keys = Directory
-            .EnumerateFiles(
-                start,
-                "*",
-                new EnumerationOptions
-                {
-                    RecurseSubdirectories = true,
-                    // Never follow or report symbolic links out of the tree.
-                    AttributesToSkip = FileAttributes.ReparsePoint,
-                    IgnoreInaccessible = false,
-                }
-            )
-            .Select(path => Path.GetRelativePath(_objects, path).Replace('\\', '/'))
-            .Where(key => key.StartsWith(prefix, StringComparison.Ordinal))
-            .Order(StringComparer.Ordinal)
-            .ToList();
+        List<string> keys;
+        try
+        {
+            keys = Directory
+                .EnumerateFiles(
+                    start,
+                    "*",
+                    new EnumerationOptions
+                    {
+                        RecurseSubdirectories = true,
+                        // Never follow or report symbolic links out of the tree.
+                        AttributesToSkip = FileAttributes.ReparsePoint,
+                        IgnoreInaccessible = false,
+                    }
+                )
+                .Select(path => Path.GetRelativePath(_objects, path).Replace('\\', '/'))
+                .Where(key => key.StartsWith(prefix, StringComparison.Ordinal))
+                .Order(CodePointComparer.Instance)
+                .ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new StorageException(
+                $"File system list failed ({ex.GetType().Name}).",
+                innerException: ex
+            );
+        }
 
         foreach (var key in keys)
         {
@@ -241,22 +303,32 @@ public sealed class FileSystemStorage : IStorageService
     )
     {
         var (objectPath, metaPath) = ResolvePaths(key);
-        var info = new FileInfo(objectPath);
-        if (!info.Exists)
+        try
         {
-            throw new StorageObjectNotFoundException(key);
-        }
+            var info = new FileInfo(objectPath);
+            if (!info.Exists)
+            {
+                throw new StorageObjectNotFoundException(key);
+            }
 
-        var sidecar = await ReadSidecarAsync(metaPath, info, cancellationToken);
-        return new StorageObjectMetadata(
-            key,
-            info.Length,
-            sidecar?.ContentType,
-            sidecar?.ETag
-                ?? $"{ToUnixNanoseconds(info.LastWriteTimeUtc):x}-{info.Length:x}",
-            new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
-            sidecar?.Metadata ?? new Dictionary<string, string>()
-        );
+            var sidecar = await ReadSidecarAsync(metaPath, info, cancellationToken);
+            return new StorageObjectMetadata(
+                key,
+                info.Length,
+                sidecar?.ContentType,
+                sidecar?.ETag
+                    ?? $"{ToUnixNanoseconds(info.LastWriteTimeUtc):x}-{info.Length:x}",
+                new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
+                sidecar?.Metadata ?? new Dictionary<string, string>()
+            );
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new StorageException(
+                $"File system metadata read failed ({ex.GetType().Name}).",
+                innerException: ex
+            );
+        }
     }
 
     private (string ObjectPath, string MetaPath) ResolvePaths(string key)
@@ -313,7 +385,17 @@ public sealed class FileSystemStorage : IStorageService
             while ((read = await source.ReadAsync(buffer.AsMemory(0, BufferSize), cancellationToken)) > 0)
             {
                 md5.AppendData(buffer, 0, read);
-                await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                try
+                {
+                    await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new StorageException(
+                        $"File system upload failed ({ex.GetType().Name}).",
+                        innerException: ex
+                    );
+                }
             }
         }
         finally
@@ -334,13 +416,30 @@ public sealed class FileSystemStorage : IStorageService
         {
             throw new StorageException(ConflictMessage, innerException: ex);
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new StorageException(
+                $"File system upload failed ({ex.GetType().Name}).",
+                innerException: ex
+            );
+        }
 
         if (Directory.Exists(destination))
         {
             throw new StorageException(ConflictMessage);
         }
 
-        File.Move(temp, destination, overwrite: true);
+        try
+        {
+            File.Move(temp, destination, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new StorageException(
+                $"File system upload failed ({ex.GetType().Name}).",
+                innerException: ex
+            );
+        }
     }
 
     private async Task WriteSidecarAsync(
@@ -352,14 +451,24 @@ public sealed class FileSystemStorage : IStorageService
         var temp = Path.Join(_tmp, $"{Guid.NewGuid():N}.meta");
         try
         {
-            await using (var file = OpenForWrite(temp))
+            try
             {
-                await JsonSerializer.SerializeAsync(file, sidecar, SidecarJson, cancellationToken);
-                await file.FlushAsync(cancellationToken);
-                file.Flush(flushToDisk: true);
-            }
+                await using (var file = OpenForWrite(temp))
+                {
+                    await JsonSerializer.SerializeAsync(file, sidecar, SidecarJson, cancellationToken);
+                    await file.FlushAsync(cancellationToken);
+                    file.Flush(flushToDisk: true);
+                }
 
-            Commit(temp, metaPath);
+                Commit(temp, metaPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new StorageException(
+                    $"File system upload failed ({ex.GetType().Name}).",
+                    innerException: ex
+                );
+            }
         }
         finally
         {
@@ -430,6 +539,47 @@ public sealed class FileSystemStorage : IStorageService
             File.Delete(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private sealed class CodePointComparer : IComparer<string>
+    {
+        public static readonly CodePointComparer Instance = new();
+
+        public int Compare(string? x, string? y)
+        {
+            if (ReferenceEquals(x, y))
+            {
+                return 0;
+            }
+
+            if (x is null)
+            {
+                return -1;
+            }
+
+            if (y is null)
+            {
+                return 1;
+            }
+
+            using var left = x.EnumerateRunes().GetEnumerator();
+            using var right = y.EnumerateRunes().GetEnumerator();
+            while (true)
+            {
+                var hasLeft = left.MoveNext();
+                var hasRight = right.MoveNext();
+                if (!hasLeft || !hasRight)
+                {
+                    return hasLeft == hasRight ? 0 : (hasLeft ? 1 : -1);
+                }
+
+                var comparison = left.Current.Value.CompareTo(right.Current.Value);
+                if (comparison != 0)
+                {
+                    return comparison;
+                }
+            }
+        }
     }
 
     /// <summary>The on-disk sidecar. Snake-case names match the documented layout.</summary>

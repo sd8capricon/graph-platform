@@ -18,7 +18,7 @@ from ingestion_worker import stages
 from ingestion_worker.celery_app import app
 from ingestion_worker.config import load_worker_config
 from ingestion_worker.errors import RetryableIngestionError
-from ingestion_worker.jobs import fail_job, run_stage
+from ingestion_worker.jobs import fail_cleanup_job, fail_job, run_stage
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,7 @@ EXTRACT_ENTITIES_TASK_NAME = "ingestion_worker.tasks.extract_entities"
 CONSTRUCT_GRAPH_TASK_NAME = "ingestion_worker.tasks.construct_graph"
 EMBED_NODES_TASK_NAME = "ingestion_worker.tasks.embed_nodes"
 UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME = "ingestion_worker.tasks.unpublish_knowledge_base"
+RUN_CLEANUP_JOB_TASK_NAME = "ingestion_worker.tasks.run_cleanup_job"
 
 MAX_RETRIES = 5
 
@@ -125,16 +126,49 @@ def unpublish_knowledge_base(self, job_id: str) -> None:
     asyncio.run(run_stage(stages.unpublish_knowledge_base, _publish, job_id))
 
 
+class CleanupTask(Task):
+    """Task base that records a terminal cleanup failure on the outbox row."""
+
+    acks_late = True
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        cleanup_id = args[0] if args else None
+        if not cleanup_id:
+            return
+        try:
+            asyncio.run(fail_cleanup_job(str(cleanup_id), str(exc)))
+        except Exception:  # noqa: BLE001 - never mask the original failure
+            logger.exception("could not record cleanup failure for %s", cleanup_id)
+
+
+@app.task(
+    bind=True,
+    base=CleanupTask,
+    name=RUN_CLEANUP_JOB_TASK_NAME,
+    autoretry_for=(RetryableIngestionError,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=MAX_RETRIES,
+)
+def run_cleanup_job(self, cleanup_id: str) -> None:
+    """Cleanup stage for an API-deleted failed Knowledge Base or organization."""
+    load_worker_config()
+    asyncio.run(run_stage(stages.run_cleanup_job, _publish, cleanup_id))
+
+
 __all__ = [
     "extract_ontology",
     "extract_entities",
     "construct_graph",
     "embed_nodes",
     "unpublish_knowledge_base",
+    "run_cleanup_job",
     "IngestionTask",
+    "CleanupTask",
     "EXTRACT_ONTOLOGY_TASK_NAME",
     "EXTRACT_ENTITIES_TASK_NAME",
     "CONSTRUCT_GRAPH_TASK_NAME",
     "EMBED_NODES_TASK_NAME",
     "UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME",
+    "RUN_CLEANUP_JOB_TASK_NAME",
 ]

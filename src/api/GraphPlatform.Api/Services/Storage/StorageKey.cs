@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace GraphPlatform.Api.Services.Storage;
@@ -19,7 +20,7 @@ public static partial class StorageKey
     [GeneratedRegex("^[A-Za-z]:")]
     private static partial Regex DrivePrefix();
 
-    [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
+    [GeneratedRegex(@"\A[A-Za-z_][A-Za-z0-9_]*\z")]
     private static partial Regex MetadataName();
 
     /// <summary>
@@ -98,10 +99,14 @@ public static partial class StorageKey
                 );
             }
 
-            if (value is null || !value.All(char.IsAscii))
+            if (
+                value is null
+                || !value.All(char.IsAscii)
+                || value.Any(c => c < 0x20 || c == 0x7F)
+            )
             {
                 throw new InvalidStorageKeyException(
-                    $"Metadata value for '{name}' must be an ASCII string.",
+                    $"Metadata value for '{name}' must be a printable ASCII string.",
                     nameof(metadata)
                 );
             }
@@ -119,7 +124,7 @@ public static partial class StorageKey
         string paramName
     )
     {
-        if (value.Length > MaxLength)
+        if (RuneCount(value) > MaxLength)
         {
             throw new InvalidStorageKeyException(
                 $"{what} is longer than {MaxLength} characters.",
@@ -182,5 +187,16 @@ public static partial class StorageKey
         }
 
         return value;
+    }
+
+    private static int RuneCount(string value)
+    {
+        var count = 0;
+        foreach (var _ in value.EnumerateRunes())
+        {
+            count++;
+        }
+
+        return count;
     }
 }

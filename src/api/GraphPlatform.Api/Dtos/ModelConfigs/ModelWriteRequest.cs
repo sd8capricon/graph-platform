@@ -109,6 +109,13 @@ public abstract class ModelWriteRequest : IValidatableObject
                 );
             }
         }
+        else if (EmbeddingDimension is not null)
+        {
+            yield return new ValidationResult(
+                "embeddingDimension is invalid when 'embedding' is not in type.",
+                [nameof(EmbeddingDimension)]
+            );
+        }
     }
 
     /// <summary>

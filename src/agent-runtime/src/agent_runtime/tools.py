@@ -1,12 +1,41 @@
 from langchain.tools import ToolRuntime, tool
 
 from agent_runtime.context import AgentContext
-from agent_runtime.models import NodeRef
+from agent_runtime.models import NodeInstanceRef, NodeRef
 from agent_runtime.serializers import AgentSerializer
 from common.models.graph_schema_registry import GraphSchemaRegistry
 from common.models.node_embedding import NodeEmbedding
 from common.schemas.graph_schema_registry import SchemaType
-from common.schemas.knowledge_base import KnowledgeNode
+
+
+def _require_non_blank(value: str | None, field: str) -> str | None:
+    """Reject a present-but-blank optional string, trimming valid values."""
+    if value is None:
+        return None
+    if not value.strip():
+        raise ValueError(f"{field} must not be blank")
+    return value.strip()
+
+
+def _require_label(value: str, field: str) -> str:
+    """Require a non-blank graph label that is safe to inline as a Cypher label."""
+    if not value.strip():
+        raise ValueError(f"{field} must not be blank")
+    if not value.isidentifier():
+        raise ValueError(f"{field} must be a valid graph label")
+    return value
+
+
+def _require_property_filters(properties: dict | None) -> dict | None:
+    """Reject property-filter keys that cannot safely be rendered in Cypher."""
+    if properties is None:
+        return None
+    for key in properties:
+        if not isinstance(key, str) or not key or any(
+            ord(char) < 0x20 or ord(char) == 0x7F for char in key
+        ):
+            raise ValueError("property filter names must be printable non-empty strings")
+    return properties
 
 
 @tool(
@@ -48,6 +77,9 @@ async def search_entities(
     """Vector-search NodeEmbedding for context.graph_name; not scoped to attached_kb_ids."""
     if not query.strip():
         raise ValueError("query must not be empty")
+    if labels is not None:
+        for label in labels:
+            _require_label(label, "labels")
 
     context = runtime.context
     records = await NodeEmbedding.vector_search(
@@ -77,12 +109,13 @@ async def get_node_schema(node: NodeRef, runtime: ToolRuntime[AgentContext]):
         )
     if not node.label.strip():
         raise ValueError("node.label is required to look up a schema")
+    label = _require_label(node.label, "node.label")
 
     context = runtime.context
     entries = (
         await context.repository.get_node_schema(context.graph_name, node.id)
         if node.id
-        else await context.repository.get_label_schema(context.graph_name, node.label)
+        else await context.repository.get_label_schema(context.graph_name, label)
     )
 
     relationship_labels = {
@@ -95,7 +128,7 @@ async def get_node_schema(node: NodeRef, runtime: ToolRuntime[AgentContext]):
             context.session,
             context.graph_name,
             context.organization_id,
-            [node.label],
+            [label],
             type=SchemaType.NODE,
         ),
         await GraphSchemaRegistry.get_properties_by_name(
@@ -116,9 +149,9 @@ async def get_node_schema(node: NodeRef, runtime: ToolRuntime[AgentContext]):
 
     return AgentSerializer.node_schema_to_dict(
         node.id,
-        node.label,
+        label,
         entries,
-        node_properties=node_properties.get(node.label, []),
+        node_properties=node_properties.get(label, []),
         relationship_properties=relationship_properties,
         neighbor_properties=neighbor_properties,
     )
@@ -132,13 +165,17 @@ async def get_node_schema(node: NodeRef, runtime: ToolRuntime[AgentContext]):
     )
 )
 async def get_node_neighbours(
-    node: KnowledgeNode,
+    node: NodeInstanceRef,
     runtime: ToolRuntime[AgentContext],
     relationships: list[str] | None = None,
 ):
     """Delegates to AgeGraphRepository.get_node_neighbours and reshapes the (source, relationship, target) triplets via AgentSerializer.node_neighbours_to_dict. Requires node.id."""
-    if node.id is None:
+    if node.id is None or not node.id.strip():
         raise ValueError("node.id is required to look up its relationships")
+    _require_label(node.label, "node.label")
+    if relationships is not None:
+        for relationship in relationships:
+            _require_label(relationship, "relationships")
 
     context = runtime.context
     triplets = await context.repository.get_node_neighbours(
@@ -169,6 +206,16 @@ async def get_relationship(
     """Delegates to AgeGraphRepository.search_relationships and reshapes the (source, relationship, target) triplets via AgentSerializer.relationship_matches_to_dict. Requires a non-empty relationship label."""
     if not relationship.strip():
         raise ValueError("relationship must not be empty")
+    relationship = _require_label(relationship, "relationship")
+    source_label = _require_non_blank(source_label, "source_label")
+    target_label = _require_non_blank(target_label, "target_label")
+    source_id = _require_non_blank(source_id, "source_id")
+    target_id = _require_non_blank(target_id, "target_id")
+    if source_label is not None:
+        _require_label(source_label, "source_label")
+    if target_label is not None:
+        _require_label(target_label, "target_label")
+    properties = _require_property_filters(properties)
 
     context = runtime.context
     triplets = await context.repository.search_relationships(

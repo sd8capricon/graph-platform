@@ -10,10 +10,13 @@ import os
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.config import DEFAULT_CONFIG_PATH, load_config, settings
 from common.logging_setup import configure_logging
+from common.models.model_config import ModelConfig
 from common.schemas.logging import LoggingSettings
 from common.schemas.model import Model, ModelType
 from ingestion_worker.errors import NonRetryableIngestionError
@@ -107,9 +110,67 @@ def embedding_model_for_job(embedding_model_id: str | None) -> Model:
     )
 
 
+async def resolve_embedding_model_for_job(session: AsyncSession, job) -> Model:
+    """Resolve a job's embedding model, preferring the API-owned row when present.
+
+    A job carries a model id chosen at publish time. If `model_config` has an
+    organization-scoped row for that id, it is authoritative (an API edit or key
+    rotation must win over a stale YAML entry with the same id). YAML remains
+    the fallback for legacy/demo setups and for minimal deployments without the
+    API table.
+    """
+    if not job.embedding_model_id:
+        return embedding_model_for_job(None)
+
+    row: ModelConfig | None = None
+    try:
+        row = await session.get(ModelConfig, job.embedding_model_id)
+    except SQLAlchemyError as exc:
+        text = str(exc).lower()
+        if not (
+            "no such table" in text
+            or "does not exist" in text
+            or "undefinedtable" in text
+        ):
+            raise
+
+    if row is not None:
+        if row.organization_id != job.organization_id:
+            raise NonRetryableIngestionError(
+                f"embedding model {job.embedding_model_id!r} does not belong to organization {job.organization_id!r}"
+            )
+        try:
+            model = Model.model_validate(
+                {
+                    "id": row.id,
+                    "display_name": row.display_name,
+                    "name": row.name,
+                    "provider": row.provider,
+                    "connection_string": row.connection_string,
+                    "auth_mode": row.auth_mode,
+                    "api_key": row.api_key,
+                    "type": row.type,
+                    "embedding_dimension": row.embedding_dimension,
+                    "reasoning_effort": row.reasoning_effort,
+                }
+            )
+        except ValidationError as exc:
+            raise NonRetryableIngestionError(
+                f"embedding model {job.embedding_model_id!r} stored by the API is invalid: {exc}"
+            ) from exc
+        if ModelType.EMBEDDING not in model.type:
+            raise NonRetryableIngestionError(
+                f"model {job.embedding_model_id!r} is not an embedding model"
+            )
+        return model
+
+    return embedding_model_for_job(job.embedding_model_id)
+
+
 __all__ = [
     "rabbitmq_url",
     "embedding_model_for_job",
+    "resolve_embedding_model_for_job",
     "load_worker_config",
     "load_worker_settings",
     "configure_worker_logging",

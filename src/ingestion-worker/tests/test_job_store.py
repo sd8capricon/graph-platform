@@ -281,6 +281,68 @@ class _CapturingSession:
         return _FakeResult()
 
 
+async def test_mark_job_failed_is_guarded_and_records_file_failures():
+    engine = await _store_engine()
+    async with AsyncSession(engine) as session:
+        await _insert_job(session, status="completed")
+        store = IndexJobStore(session)
+        assert await store.mark_job_failed("job-1", "stale failure") is False
+        assert (await store.get_job("job-1")).status == "completed"
+
+    async with AsyncSession(engine) as session:
+        await _insert_job(session, id="job-2", status="running")
+        store = IndexJobStore(session)
+        file_row_id = await store.create_file("job-2", "file-1")
+        await session.commit()
+        failed_files = await store.fail_job_files("job-2", "boom")
+        assert failed_files == 1
+        assert await store.mark_job_failed(
+            "job-2", "boom", failed_files_added=failed_files
+        )
+        job = await store.get_job("job-2")
+        assert job.status == "failed"
+        assert job.failed_files == 1
+        rows = await store.list_files("job-2")
+        assert rows[0].id == file_row_id
+        assert rows[0].status == "failed"
+        assert rows[0].attempts == 1
+        assert rows[0].error == "boom"
+
+        assert await store.mark_job_failed("job-2", "again") is False
+
+    await engine.dispose()
+
+
+async def test_complete_file_is_scoped_to_the_job():
+    engine = await _store_engine()
+    async with AsyncSession(engine) as session:
+        await _insert_job(session, id="job-1", status="running")
+        await _insert_job(session, id="job-2", status="running")
+        store = IndexJobStore(session)
+        job1_file = await store.create_file("job-1", "file-1")
+        await session.commit()
+
+        assert await store.complete_file(job1_file, job_id="job-2") is False
+        assert (await store.list_files("job-1"))[0].status == "pending"
+        assert await store.complete_file(job1_file, job_id="job-1") is True
+        assert (await store.list_files("job-1"))[0].status == "extracted"
+
+    await engine.dispose()
+
+
+async def test_clear_graph_dispatch_releases_only_a_running_claim():
+    engine = await _store_engine()
+    async with AsyncSession(engine) as session:
+        await _insert_job(session, status="running", graph_dispatched=True)
+        store = IndexJobStore(session)
+
+        assert await store.clear_graph_dispatch("job-1") is True
+        assert (await store.get_job("job-1")).graph_dispatched is False
+        assert await store.clear_graph_dispatch("job-1") is False
+
+    await engine.dispose()
+
+
 async def test_claim_compiles_to_for_update_skip_locked_on_postgres():
     session = _CapturingSession()
     await IndexJobStore(session).claim_queued_jobs()

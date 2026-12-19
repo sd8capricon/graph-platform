@@ -69,15 +69,15 @@ Content-Type: application/json
   "displayName": "OpenAI embeddings",
   "name": "text-embedding-3-small",
   "provider": "openai",
-  "authMode": "managed_identity",
   "type": ["embedding"],
-  "embeddingDimension": 1536
+  "embeddingDimension": 1536,
+  "apiKey": "sk-replace-me"
 }
 
 @modelId = {{createModel.response.body.$.id}}
 
-### Create a chat model. apiKey is required when authMode is "api_key", and is never echoed back -
-### responses expose only hasApiKey.
+### Create a chat model. apiKey is always required and is never echoed back - responses expose
+### only hasApiKey; the API stores authMode as api_key.
 POST {{host}}/api/organizations/{{organizationId}}/models
 Authorization: Bearer {{token}}
 Content-Type: application/json
@@ -87,7 +87,6 @@ Content-Type: application/json
   "displayName": "Chat model",
   "name": "gpt-4o",
   "provider": "openai",
-  "authMode": "api_key",
   "apiKey": "sk-replace-me",
   "type": ["thinking"],
   "reasoningEffort": "medium"

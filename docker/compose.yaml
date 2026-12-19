@@ -22,6 +22,14 @@ services:
         condition: service_healthy
     restart: "no"
 
+  storage-init:
+    image: alpine:3.25
+    command: ["sh", "-c", "mkdir -p /data/storage && chown -R 1654:1654 /data/storage"]
+    user: "0:0"
+    volumes:
+      - ../data/volumes/storage:/data/storage
+    restart: "no"
+
   api:
     image: graph-platform/api:latest
     pull_policy: build
@@ -46,6 +54,8 @@ services:
       postgres:
         condition: service_healthy
       api-migrations:
+        condition: service_completed_successfully
+      storage-init:
         condition: service_completed_successfully
     volumes:
       - ../data/volumes/storage:/data/storage
@@ -87,6 +97,8 @@ services:
       - -A
       - ingestion_worker.celery_app
       - worker
+      - -Q
+      - q.ontology,q.entity,q.graph,q.embedding
     environment:
       PGHOST: ${PGHOST:-postgres}
       PGPORT: ${PGPORT:-5432}

@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from common.schemas.model import Model
 from common.schemas.redis import RedisSettings
@@ -27,6 +27,17 @@ class AppSettings(BaseModel):
     storage: StorageSettings = Field(default_factory=StorageSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
 
+    @field_validator("models")
+    @classmethod
+    def model_ids_must_be_unique(cls, models: list[Model]) -> list[Model]:
+        """Reject duplicate configured model ids, since they are provenance keys."""
+        seen: set[str] = set()
+        for model in models:
+            if model.id in seen:
+                raise ValueError(f"duplicate model id {model.id!r}")
+            seen.add(model.id)
+        return models
+
     def __init__(self, path: str | Path | None = None, **data: Any):
         """Build AppSettings, optionally loading fields from a YAML config file.
 
@@ -42,6 +53,12 @@ class AppSettings(BaseModel):
         """
         if path is not None:
             loaded = yaml.safe_load(Path(path).read_text())
+            if loaded is None:
+                loaded = {}
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"config file {str(path)!r} must contain a YAML mapping at the top level"
+                )
             data.setdefault("models", loaded.get("models") or [])
             data.setdefault("storage", loaded.get("storage") or {})
             data.setdefault("redis", loaded.get("redis") or {})

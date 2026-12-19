@@ -10,7 +10,7 @@ from common.database.indexes import (
     ensure_embedding_index,
 )
 from common.models.base import Base
-from common.schemas.model import Model
+from common.schemas.model import Model, ModelType
 from common.schemas.node_embedding import NodeEmbeddingDTO
 from common.services.embedding_service import EmbeddingService
 
@@ -154,6 +154,10 @@ class NodeEmbedding(Base):
                 f"{model.identifier} has no embedding_dimension; it is not an "
                 "embedding model and cannot be searched against"
             )
+        if ModelType.EMBEDDING not in model.type:
+            raise ValueError(f"{model.identifier} is not an embedding model")
+        if labels is not None and not labels:
+            return []
 
         embeddings = await EmbeddingService.compute_embeddings(model, [query])
         if embeddings is None:
@@ -175,7 +179,7 @@ class NodeEmbedding(Base):
             )
             .limit(limit)
         )
-        if labels:
+        if labels is not None:
             stmt = stmt.where(cls.label.in_(labels))
         if knowledge_base_id is not None:
             stmt = stmt.where(cls.knowledge_base_id == knowledge_base_id)

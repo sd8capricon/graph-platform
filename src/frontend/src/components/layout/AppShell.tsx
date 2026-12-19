@@ -17,7 +17,7 @@ import { SidebarInset, SidebarProvider, SidebarTrigger } from '@/components/ui/s
  */
 export function AppShell() {
   const location = useLocation()
-  const mainRef = React.useRef<HTMLElement>(null)
+  const mainRef = React.useRef<HTMLDivElement>(null)
   const isFirstRender = React.useRef(true)
 
   React.useEffect(() => {
@@ -42,7 +42,7 @@ export function AppShell() {
           <UserMenu />
         </header>
 
-        <main
+        <div
           id="main"
           ref={mainRef}
           tabIndex={-1}
@@ -51,7 +51,7 @@ export function AppShell() {
           <div className="mx-auto w-full max-w-7xl space-y-6">
             <Outlet />
           </div>
-        </main>
+        </div>
       </SidebarInset>
     </SidebarProvider>
   )

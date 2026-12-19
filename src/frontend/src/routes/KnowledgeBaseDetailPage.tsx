@@ -1,9 +1,10 @@
 import * as React from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Database, Pencil, Rocket, Trash2, Undo2 } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 
-import { isApiError } from '@/api/errors'
+import { getFieldErrors, isApiError } from '@/api/errors'
 import { env } from '@/app/env'
 import type { FileDto } from '@/api/types'
 import { ActionTooltip } from '@/components/data/ActionTooltip'
@@ -45,6 +46,7 @@ import {
   useUnpublishKnowledgeBase,
 } from '@/queries/use-knowledge-bases'
 import { useOrganizationQuery } from '@/queries/use-organizations'
+import { qk } from '@/queries/keys'
 import {
   useDeleteFile,
   useDownloadFile,
@@ -65,11 +67,22 @@ export function KnowledgeBaseDetailPage() {
   const { organizationId, canAuthor } = useCurrentOrg()
   const navigate = useNavigate()
 
+  const queryClient = useQueryClient()
   const knowledgeBaseQuery = useKnowledgeBaseQuery(organizationId, knowledgeBaseId)
   const knowledgeBase = knowledgeBaseQuery.data
   const organizationQuery = useOrganizationQuery(organizationId)
 
   useDocumentTitle(knowledgeBase?.name ?? 'Knowledge base')
+
+  // The detail response embeds files and polls while the KB is in flight; keep
+  // the standalone files query in sync with that fresher server snapshot.
+  React.useEffect(() => {
+    if (!knowledgeBase) return
+    queryClient.setQueryData(
+      qk.knowledgeBases.files(organizationId, knowledgeBaseId),
+      knowledgeBase.files,
+    )
+  }, [knowledgeBase, organizationId, knowledgeBaseId, queryClient])
 
   // The detail response already embeds the files, so seed rather than refetch.
   const filesQuery = useFilesQuery(organizationId, knowledgeBaseId, knowledgeBase?.files)
@@ -161,7 +174,9 @@ export function KnowledgeBaseDetailPage() {
               return
             }
             const message = isApiError(uploadError)
-              ? (uploadError.detail ?? uploadError.title)
+              ? (getFieldErrors(uploadError).file?.[0] ??
+                uploadError.detail ??
+                uploadError.title)
               : 'Upload failed.'
             setTasks((current) =>
               current.map((task) =>
@@ -370,6 +385,7 @@ export function KnowledgeBaseDetailPage() {
               downloadingId={downloadingId}
               deletingId={deleteFile.isPending ? (pendingFileDelete?.id ?? null) : null}
               onDownload={(file) => {
+                if (downloadingId) return
                 setDownloadingId(file.id)
                 downloadFile.mutate(file, {
                   onError: (downloadError) =>

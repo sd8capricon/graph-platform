@@ -6,7 +6,12 @@ wrappers in `tasks.py` stay thin translators of errors into retry/DLQ policy.
 `fail_job` records a terminal failure once a task's retries are exhausted.
 """
 
-from ingestion_worker.job_store import KB_FAILED, IndexJobStore
+from ingestion_worker.job_store import (
+    JOB_QUEUED,
+    JOB_RUNNING,
+    KB_FAILED,
+    IndexJobStore,
+)
 
 
 async def fail_job(job_id: str, error: str) -> None:
@@ -22,14 +27,32 @@ async def fail_job(job_id: str, error: str) -> None:
         async with open_job_resources() as (session, _repository):
             store = IndexJobStore(session)
             job = await store.get_job(job_id)
-            await store.mark_job_failed(job_id, error)
-            if job is not None:
-                await store.set_knowledge_base_state(job.knowledge_base_id, KB_FAILED)
+            failed = False
+            if job is not None and job.status in (JOB_QUEUED, JOB_RUNNING):
+                files_failed = await store.fail_job_files(job_id, error)
+                failed = await store.mark_job_failed(
+                    job_id, error, failed_files_added=files_failed
+                )
+                if failed:
+                    await store.set_knowledge_base_state(
+                        job.knowledge_base_id, KB_FAILED
+                    )
             await session.commit()
-            if job is not None and cache is not None:
+            if failed and job is not None and cache is not None:
                 await cache.invalidate_knowledge_base(
                     job.organization_id, job.knowledge_base_id, job_id=job.id
                 )
+
+
+async def fail_cleanup_job(cleanup_id: str, error: str) -> None:
+    """Record a terminal failure on an API-initiated cleanup outbox row."""
+    from ingestion_worker.cleanup_store import CleanupJobStore
+    from ingestion_worker.db import open_job_resources
+
+    async with open_job_resources() as (session, _repository):
+        store = CleanupJobStore(session)
+        await store.mark_failed(cleanup_id, error)
+        await session.commit()
 
 
 async def run_stage(fn, publish, *args) -> None:
@@ -48,10 +71,10 @@ async def run_stage(fn, publish, *args) -> None:
     from ingestion_worker.cache import open_cache_invalidator
     from ingestion_worker.storage import open_storage_service
 
-    async with open_cache_invalidator() as cache:
-        async with open_job_resources() as (session, repository):
-            async with open_storage_service() as storage:
-                try:
+    try:
+        async with open_cache_invalidator() as cache:
+            async with open_job_resources() as (session, repository):
+                async with open_storage_service() as storage:
                     await fn(
                         session,
                         publish,
@@ -60,8 +83,8 @@ async def run_stage(fn, publish, *args) -> None:
                         repository=repository,
                         storage=storage,
                     )
-                except Exception as exc:
-                    raise classify_exception(exc) from exc
+    except Exception as exc:
+        raise classify_exception(exc) from exc
 
 
-__all__ = ["fail_job", "run_stage"]
+__all__ = ["fail_job", "fail_cleanup_job", "run_stage"]

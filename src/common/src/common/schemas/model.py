@@ -71,8 +71,16 @@ class Model(BaseModel):
     auth_mode: AuthMode
     type: list[ModelType] = Field(default_factory=list)
     api_key: SecretStr | None = None
-    embedding_dimension: int | None = None
+    embedding_dimension: int | None = Field(default=None, gt=0)
     reasoning_effort: str | None = None
+
+    @field_validator("display_name", "name", "provider")
+    @classmethod
+    def ensure_required_text_is_not_blank(cls, value: str) -> str:
+        """Reject an empty/whitespace-only display name, model name or provider."""
+        if not value.strip():
+            raise ValueError("value must not be blank")
+        return value
 
     @field_validator("id")
     @classmethod
@@ -115,22 +123,27 @@ class Model(BaseModel):
         if isinstance(data, dict) and "api_key_env" in data:
             data = dict(data)
             env_name = data.pop("api_key_env")
-            if env_name:
-                data.setdefault("api_key", os.environ.get(env_name))
+            if env_name and data.get("api_key") is None:
+                data["api_key"] = os.environ.get(env_name)
         return data
 
     @model_validator(mode="after")
     def ensure_api_key_matches_auth_mode(self) -> "Model":
-        """Ensure api_key is provided only when it's required by auth_mode.
+        """Ensure api_key is present exactly when required by auth_mode.
 
         Returns:
             The validated Model instance.
 
         Raises:
-            ValueError: If auth_mode is 'api_key' but no api_key was provided.
+            ValueError: If auth_mode is 'api_key' without a non-blank key, or
+                auth_mode is 'managed_identity' with a key supplied.
         """
-        if self.auth_mode == AuthMode.API_KEY and self.api_key is None:
+        if self.auth_mode == AuthMode.API_KEY and (
+            self.api_key is None or not self.api_key.get_secret_value().strip()
+        ):
             raise ValueError("api_key is required when auth_mode is 'api_key'")
+        if self.auth_mode == AuthMode.MANAGED_IDENTITY and self.api_key is not None:
+            raise ValueError("api_key is invalid when auth_mode is 'managed_identity'")
         return self
 
     @model_validator(mode="after")
@@ -181,6 +194,10 @@ class Model(BaseModel):
         if ModelType.EMBEDDING in self.type and self.embedding_dimension is None:
             raise ValueError(
                 "embedding_dimension is required when 'embedding' is in type"
+            )
+        if ModelType.EMBEDDING not in self.type and self.embedding_dimension is not None:
+            raise ValueError(
+                "embedding_dimension is invalid when 'embedding' is not in type"
             )
         return self
 

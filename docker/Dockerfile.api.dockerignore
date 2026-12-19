@@ -8,3 +8,9 @@
 **/*.pyc
 data
 src/api/GraphPlatform.Api/appsettings.Development.json
+# Never bake developer secrets (provider keys / DB creds) into images.
+**/.env
+**/.env.*
+!src/frontend/.env
+!src/frontend/.env.production
+!src/frontend/.env.example

@@ -1,5 +1,17 @@
+from collections.abc import Iterable
+from typing import Any
+
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import JSON, CheckConstraint, String, Text, cast, select
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    String,
+    Text,
+    TypeDecorator,
+    UniqueConstraint,
+    cast,
+    select,
+)
 from sqlalchemy.dialects.postgresql import JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, contains_eager, mapped_column, relationship
@@ -7,8 +19,25 @@ from sqlalchemy.orm import Mapped, contains_eager, mapped_column, relationship
 from common.models.base import Base
 from common.models.schema_embedding import SchemaEmbedding
 from common.schemas.graph_schema_registry import GraphSchemaRegistryDTO, SchemaType
-from common.schemas.model import Model
+from common.schemas.model import Model, ModelType
 from common.services.embedding_service import EmbeddingService
+
+
+class SchemaTypeColumn(TypeDecorator):
+    """Store a `SchemaType` as its snake-case string and load it back as an enum."""
+
+    impl = String(32)
+    cache_ok = True
+
+    def process_bind_param(self, value: SchemaType | str | None, dialect: Any) -> str | None:
+        if value is None:
+            return None
+        return value.value if isinstance(value, SchemaType) else str(value)
+
+    def process_result_value(
+        self, value: str | None, dialect: Any
+    ) -> SchemaType | None:
+        return SchemaType(value) if value is not None else None
 
 
 class GraphSchemaRegistry(Base):
@@ -51,6 +80,13 @@ class GraphSchemaRegistry(Base):
         CheckConstraint(
             "type IN ('node', 'relationship')", name="ck_graph_registry_type"
         ),
+        UniqueConstraint(
+            "organization_id",
+            "graph_name",
+            "type",
+            "name",
+            name="uq_graph_registry_org_graph_type_name",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -61,7 +97,7 @@ class GraphSchemaRegistry(Base):
     knowledge_base_ids: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
     )
-    type: Mapped[SchemaType] = mapped_column(String(32), nullable=False)
+    type: Mapped[SchemaType] = mapped_column(SchemaTypeColumn(), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     aliases: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
@@ -69,7 +105,6 @@ class GraphSchemaRegistry(Base):
     source_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
     embedding_row: Mapped[SchemaEmbedding | None] = relationship(
-        back_populates="graph_registry",
         cascade="all, delete-orphan",
         lazy="selectin",
         uselist=False,
@@ -144,6 +179,10 @@ class GraphSchemaRegistry(Base):
                 f"{model.identifier} has no embedding_dimension; it is not an "
                 "embedding model and cannot be searched against"
             )
+        if ModelType.EMBEDDING not in model.type:
+            raise ValueError(f"{model.identifier} is not an embedding model")
+        if knowledge_base_ids is not None and not knowledge_base_ids:
+            return []
 
         embeddings = await EmbeddingService.compute_embeddings(model, [query])
         if embeddings is None:
@@ -172,7 +211,7 @@ class GraphSchemaRegistry(Base):
             stmt = stmt.where(
                 cls.type == (type.value if isinstance(type, SchemaType) else type)
             )
-        if knowledge_base_ids:
+        if knowledge_base_ids is not None:
             stmt = stmt.where(
                 cast(cls.knowledge_base_ids, JSONB).op("?|")(array(knowledge_base_ids))
             )

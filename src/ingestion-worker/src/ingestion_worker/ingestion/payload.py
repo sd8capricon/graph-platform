@@ -88,8 +88,22 @@ class UploadedKbFile(BaseModel):
     relationships: list[FileRelationship] = Field(default_factory=list)
 
 
-def parse_uploaded_file(data: bytes | str) -> UploadedKbFile:
+def _check_label_is_identifier(value: str, what: str) -> None:
+    if not value.isidentifier():
+        raise ValueError(f"{what} {value!r} is not a valid graph label identifier")
+
+
+def parse_uploaded_file(
+    data: bytes | str, *, allow_cross_file_references: bool = False
+) -> UploadedKbFile:
     """Parse raw upload bytes into an :class:`UploadedKbFile`.
+
+    Args:
+        data: UTF-8 JSON bytes or text.
+        allow_cross_file_references: Defer relationship-endpoint existence to
+            job-level validation against the union of files (used by the worker
+            for multi-file jobs). Direct single-file parsing validates endpoints
+            within the file.
 
     Raises:
         ValueError: If the bytes are not UTF-8 JSON or fail validation.
@@ -110,24 +124,158 @@ def parse_uploaded_file(data: bytes | str) -> UploadedKbFile:
         envelope = UploadedKbFile.model_validate(raw)
     except Exception as exc:
         raise ValueError(f"uploaded file does not match the expected format: {exc}") from exc
+    node_ids: set[str] = set()
+    node_labels: dict[str, str] = {}
     for node in envelope.nodes:
         if not node.id or not node.id.strip():
             raise ValueError("uploaded file contains a node with a blank id")
+        if node.id in node_ids:
+            raise ValueError(
+                f"uploaded file contains duplicate node id {node.id!r}"
+            )
         if not node.label or not node.label.strip():
             raise ValueError("uploaded file contains a node with a blank label")
+        _check_label_is_identifier(node.label, "node label")
+        node_ids.add(node.id)
+        node_labels[node.id] = node.label
+
     for rel in envelope.relationships:
         if not rel.label or not rel.label.strip():
             raise ValueError("uploaded file contains a relationship with a blank label")
-        if not rel.source_id or not rel.target_id:
+        _check_label_is_identifier(rel.label, "relationship label")
+        if (
+            not rel.source_id
+            or not rel.source_id.strip()
+            or not rel.target_id
+            or not rel.target_id.strip()
+        ):
             raise ValueError("uploaded file contains a relationship with a blank endpoint id")
+        if not allow_cross_file_references and (
+            rel.source_id not in node_ids or rel.target_id not in node_ids
+        ):
+            raise ValueError(
+                "uploaded file contains a relationship endpoint that does not refer to a node"
+            )
+
     if envelope.schema_block is not None:
-        for label in envelope.schema_block.labels:
+        schema = envelope.schema_block
+        declared_labels: set[str] = set()
+        for label in schema.labels:
             if not label.name or not label.name.strip():
                 raise ValueError("uploaded file schema contains a label with a blank name")
-        for rel in envelope.schema_block.relationships:
+            _check_label_is_identifier(label.name, "schema label")
+            if label.name in declared_labels:
+                raise ValueError(
+                    f"uploaded file schema declares label {label.name!r} more than once"
+                )
+            declared_labels.add(label.name)
+
+        declared_relationships: set[str] = set()
+        for rel in schema.relationships:
             if not rel.name or not rel.name.strip():
-                raise ValueError("uploaded file schema contains a relationship with a blank name")
+                raise ValueError(
+                    "uploaded file schema contains a relationship with a blank name"
+                )
+            _check_label_is_identifier(rel.name, "schema relationship label")
+            if rel.name in declared_relationships:
+                raise ValueError(
+                    f"uploaded file schema declares relationship {rel.name!r} more than once"
+                )
+            declared_relationships.add(rel.name)
+
+        triplets: set[tuple[str, str, str]] = set()
+        for triplet in schema.triplets:
+            if (
+                not triplet.source
+                or not triplet.source.strip()
+                or not triplet.relationship
+                or not triplet.relationship.strip()
+                or not triplet.target
+                or not triplet.target.strip()
+            ):
+                raise ValueError(
+                    "uploaded file schema contains a triplet with a blank label"
+                )
+            if triplet.source not in declared_labels or triplet.target not in declared_labels:
+                raise ValueError(
+                    f"uploaded file schema triplet references an undeclared node label: "
+                    f"{triplet.source!r} -> {triplet.target!r}"
+                )
+            if triplet.relationship not in declared_relationships:
+                raise ValueError(
+                    f"uploaded file schema triplet references an undeclared relationship: "
+                    f"{triplet.relationship!r}"
+                )
+            triplets.add((triplet.source, triplet.relationship, triplet.target))
+
+        for node in envelope.nodes:
+            if node.label not in declared_labels:
+                raise ValueError(
+                    f"uploaded file instance label {node.label!r} is not declared in the upload schema"
+                )
+        for rel in envelope.relationships:
+            if rel.label not in declared_relationships:
+                raise ValueError(
+                    f"uploaded file relationship label {rel.label!r} is not declared in the upload schema"
+                )
+            matching_triplets = {
+                (source, relationship, target)
+                for source, relationship, target in triplets
+                if relationship == rel.label
+            }
+            if allow_cross_file_references and (
+                rel.source_id not in node_labels or rel.target_id not in node_labels
+            ):
+                continue
+            if matching_triplets and (
+                node_labels[rel.source_id],
+                rel.label,
+                node_labels[rel.target_id],
+            ) not in matching_triplets:
+                raise ValueError(
+                    f"uploaded file relationship {rel.label!r} endpoints disagree with the upload schema triplet"
+                )
     return envelope
+
+
+def validate_envelopes(envelopes: list[UploadedKbFile]) -> None:
+    """Validate references across a job's parsed envelopes.
+
+    Per-file parsing allows a relationship to reference a node supplied by
+    another file; this checks the union of all node ids and label/triplet
+    agreements once every file has been loaded.
+    """
+    node_labels: dict[str, str] = {}
+    for envelope in envelopes:
+        for node in envelope.nodes:
+            existing = node_labels.get(node.id)
+            if existing is not None and existing != node.label:
+                raise ValueError(
+                    f"node id {node.id!r} is declared with conflicting labels "
+                    f"{existing!r} and {node.label!r}"
+                )
+            node_labels[node.id] = node.label
+
+    for envelope in envelopes:
+        for rel in envelope.relationships:
+            if rel.source_id not in node_labels or rel.target_id not in node_labels:
+                raise ValueError(
+                    "uploaded file contains a relationship endpoint that does not refer to a node"
+                )
+            if envelope.schema_block is not None:
+                matching_triplets = {
+                    (triplet.source, triplet.relationship, triplet.target)
+                    for triplet in envelope.schema_block.triplets
+                    if triplet.relationship == rel.label
+                }
+                if matching_triplets and (
+                    node_labels[rel.source_id],
+                    rel.label,
+                    node_labels[rel.target_id],
+                ) not in matching_triplets:
+                    raise ValueError(
+                        f"uploaded file relationship {rel.label!r} endpoints disagree with the upload schema triplet"
+                    )
 
 
 def to_knowledge_base(
@@ -262,4 +410,5 @@ __all__ = [
     "to_knowledge_base",
     "to_schema_registry_records",
     "to_node_embedding_records",
+    "validate_envelopes",
 ]

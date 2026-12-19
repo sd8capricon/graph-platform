@@ -356,6 +356,73 @@ public class ModelEndpointTests(GraphPlatformApiFactory factory)
     }
 
     [Fact]
+    public async Task Updating_the_active_embedding_model_cannot_change_its_vector_space()
+    {
+        var admin = await factory.SignupAsync();
+        var organization = await factory.CreateOrganizationAsync(admin.AccessToken);
+
+        using var createResponse = await factory.CreateModelAsync(
+            admin.AccessToken,
+            organization.Id,
+            Api.EmbeddingModel()
+        );
+        createResponse.EnsureSuccessStatusCode();
+        var model = (await createResponse.Content.ReadFromJsonAsync<ModelDto>(Api.Json))!;
+
+        using var client = factory.AuthedClient(admin.AccessToken);
+        using var activate = await client.PutAsJsonAsync(
+            $"/api/organizations/{organization.Id}/embedding-model",
+            new SetActiveEmbeddingModelRequest { ModelId = model.Id },
+            Api.Json
+        );
+        activate.EnsureSuccessStatusCode();
+
+        using var toChat = await client.PutAsJsonAsync(
+            $"/api/organizations/{organization.Id}/models/{model.Id}",
+            new UpdateModelRequest
+            {
+                DisplayName = model.DisplayName,
+                Name = "gpt-4o",
+                Provider = model.Provider,
+                Type = [ModelType.Thinking],
+                ApiKey = "sk-replacement",
+            },
+            Api.Json
+        );
+        Assert.Equal(HttpStatusCode.Conflict, toChat.StatusCode);
+
+        using var newDimension = await client.PutAsJsonAsync(
+            $"/api/organizations/{organization.Id}/models/{model.Id}",
+            new UpdateModelRequest
+            {
+                DisplayName = model.DisplayName,
+                Name = model.Name,
+                Provider = model.Provider,
+                Type = [ModelType.Embedding],
+                EmbeddingDimension = 3072,
+                ApiKey = "sk-replacement",
+            },
+            Api.Json
+        );
+        Assert.Equal(HttpStatusCode.Conflict, newDimension.StatusCode);
+
+        using var renameOnly = await client.PutAsJsonAsync(
+            $"/api/organizations/{organization.Id}/models/{model.Id}",
+            new UpdateModelRequest
+            {
+                DisplayName = "Renamed embedding model",
+                Name = model.Name,
+                Provider = model.Provider,
+                Type = [ModelType.Embedding],
+                EmbeddingDimension = model.EmbeddingDimension,
+                ApiKey = "sk-replacement",
+            },
+            Api.Json
+        );
+        Assert.Equal(HttpStatusCode.OK, renameOnly.StatusCode);
+    }
+
+    [Fact]
     public async Task Models_from_another_organization_are_not_reachable()
     {
         var owner = await factory.SignupAsync();

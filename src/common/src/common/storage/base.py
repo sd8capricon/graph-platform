@@ -24,7 +24,7 @@ DEFAULT_CHUNK_SIZE = 1024 * 1024
 """Default size in bytes of each chunk `StorageService.download()` yields."""
 
 _DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
-_METADATA_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_METADATA_KEY = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class StorageError(Exception):
@@ -186,8 +186,12 @@ def validate_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
                 f"metadata key {name!r} duplicates another key ignoring case"
             )
         seen.add(name.lower())
-        if not isinstance(value, str) or not value.isascii():
-            raise InvalidStorageKeyError(f"metadata value for {name!r} must be an ASCII string")
+        if not isinstance(value, str) or not value.isascii() or any(
+            ord(char) < 0x20 or ord(char) == 0x7F for char in value
+        ):
+            raise InvalidStorageKeyError(
+                f"metadata value for {name!r} must be a printable ASCII string"
+            )
     return dict(metadata)
 
 

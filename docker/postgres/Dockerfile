@@ -4,9 +4,9 @@
 # upstream projects. No third-party combined PostgreSQL/AGE/vector image is used.
 #
 # Pinned, currently supported stable releases:
-#   - PostgreSQL 18.6           (docker-library/postgres, tag 18.6-trixie)
+#   - PostgreSQL 18.7           (docker-library/postgres, tag 18.7-trixie)
 #   - Apache AGE 1.8.0 for PG18 (apache/age, tag PG18/v1.8.0-rc0, 2026-07-09)
-#   - pgvector 0.8.6            (pgvector/pgvector, tag v0.8.6)
+#   - pgvector 1.0.0            (pgvector/pgvector, tag v1.0.0)
 #
 # The builder stage compiles both extensions against the same PostgreSQL 18
 # server headers the runtime uses; only the compiled libraries and extension
@@ -14,7 +14,7 @@
 
 ARG PG_MAJOR=18
 
-FROM postgres:${PG_MAJOR}.6-trixie AS builder
+FROM postgres:${PG_MAJOR}.7-trixie AS builder
 ARG PG_MAJOR
 
 # Bison/Flex build AGE's Cypher grammar, Perl generates its keyword list, and
@@ -46,9 +46,9 @@ RUN set -eux; \
     make -C /tmp/age install DESTDIR=/stage; \
     rm -rf /tmp/age /tmp/age.tar.gz
 
-# pgvector 0.8.6. OPTFLAGS="" avoids -march=native so the image is portable.
-ARG PGVECTOR_VERSION=0.8.6
-ARG PGVECTOR_SHA256=10bf9938906e5d643bbc4a7eea104b6f57ba4898e5b76b20e60484ea1d5a7f8f
+# pgvector 1.0.0. OPTFLAGS="" avoids -march=native so the image is portable.
+ARG PGVECTOR_VERSION=1.0.0
+ARG PGVECTOR_SHA256=4c51677b5620bce4544f06b34e354805ce05662be58927ae6119ce54c4d15952
 RUN set -eux; \
     curl -fsSL -o /tmp/pgvector.tar.gz \
         "https://github.com/pgvector/pgvector/archive/refs/tags/v${PGVECTOR_VERSION}.tar.gz"; \
@@ -59,7 +59,7 @@ RUN set -eux; \
     make -C /tmp/pgvector install DESTDIR=/stage; \
     rm -rf /tmp/pgvector /tmp/pgvector.tar.gz
 
-FROM postgres:${PG_MAJOR}.6-trixie
+FROM postgres:${PG_MAJOR}.7-trixie
 ARG PG_MAJOR
 
 # Only the installed extension artifacts cross the stage boundary.

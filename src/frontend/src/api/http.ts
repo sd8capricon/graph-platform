@@ -46,7 +46,10 @@ function notifyUnauthorized(): void {
 }
 
 export function resolveUrl(path: string): string {
-  return new URL(path.replace(/^\//, ''), env.apiBaseUrl).toString()
+  // `env.apiBaseUrl` may be an absolute URL or a same-origin path such as `/`
+  // (`.env.production`); the URL constructor requires an absolute base.
+  const base = new URL(env.apiBaseUrl, window.location.origin)
+  return new URL(path.replace(/^\//, ''), base).toString()
 }
 
 function authHeaders(): Record<string, string> {

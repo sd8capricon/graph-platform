@@ -35,7 +35,7 @@ public sealed class RedisApiCache(
                 return default;
             }
         }
-        catch (RedisException)
+        catch (Exception ex) when (ex is RedisException or TimeoutException)
         {
             logger.LogWarning("Redis cache read failed for key {CacheKey}; falling back to the database", key);
             return default;
@@ -50,7 +50,7 @@ public sealed class RedisApiCache(
             var payload = JsonSerializer.Serialize(value, JsonOptions);
             await _database.StringSetAsync(key, payload, lifetime);
         }
-        catch (RedisException)
+        catch (Exception ex) when (ex is RedisException or TimeoutException)
         {
             logger.LogWarning("Redis cache write failed for key {CacheKey}", key);
         }
@@ -71,7 +71,7 @@ public sealed class RedisApiCache(
             {
                 await _database.KeyDeleteAsync(key);
             }
-            catch (RedisException)
+            catch (Exception ex) when (ex is RedisException or TimeoutException)
             {
                 failed = true;
             }

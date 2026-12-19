@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 from psycopg import AsyncConnection
@@ -7,6 +8,8 @@ from psycopg import AsyncConnection
 # Owned by this repository: `merge_node`/`merge_relationship` maintain it and
 # `release_knowledge_base` consumes it, so a caller-supplied value is ignored.
 KNOWLEDGE_BASE_IDS_PROPERTY = "knowledge_base_ids"
+
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class AgeGraphRepository:
@@ -30,29 +33,63 @@ class AgeGraphRepository:
         """
         self.pg_connection = pg_connection
 
-    @staticmethod
-    def _age_literal(value: Any) -> str:
+    @classmethod
+    def _age_literal(cls, value: Any) -> str:
         """Convert a Python value to its Apache Age Cypher literal representation.
 
-        Handles type conversions for strings (with escaping), None, booleans,
-        numbers, and complex types via JSON serialization.
-
-        Args:
-            value: A Python value to convert.
-
-        Returns:
-            A string representation suitable for use in Cypher queries.
+        Handles strings with escaping, None, booleans, numbers, lists and maps.
+        Nested maps use unquoted (or backtick-quoted) keys rather than JSON's
+        double-quoted keys, which AGE's Cypher map grammar rejects.
         """
         if isinstance(value, str):
             escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-            return f"'{escaped}'"
+            escaped = (
+                escaped.replace("\b", "\\b")
+                .replace("\f", "\\f")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("\t", "\\t")
+            )
+            out: list[str] = []
+            for char in escaped:
+                code = ord(char)
+                if code < 0x20 or code == 0x7F:
+                    out.append(f"\\u{code:04x}")
+                else:
+                    out.append(char)
+            return "'" + "".join(out) + "'"
         if value is None:
             return "null"
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, (int, float)):
             return str(value)
+        if isinstance(value, (list, tuple)):
+            return "[" + ", ".join(cls._age_literal(item) for item in value) + "]"
+        if isinstance(value, dict):
+            entries = [
+                f"{cls._property_key(key)}: {cls._age_literal(item)}"
+                for key, item in value.items()
+            ]
+            return "{" + ", ".join(entries) + "}"
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _property_key(key: Any) -> str:
+        """Render a property-map key without allowing it to break out of the map.
+
+        Plain identifiers stay unquoted (keeping the emitted Cypher readable);
+        anything else is backtick-quoted and any embedded backtick doubled.
+        Control characters are rejected outright, since Cypher identifiers
+        cannot safely carry them.
+        """
+        if not isinstance(key, str) or not key or any(
+            ord(char) < 0x20 or ord(char) == 0x7F for char in key
+        ):
+            raise ValueError(f"property name must be a non-empty printable string, got {key!r}")
+        if _PLAIN_IDENTIFIER.fullmatch(key):
+            return key
+        return "`" + key.replace("`", "``") + "`"
 
     @classmethod
     def _age_properties_literal(cls, properties: dict[str, Any]) -> str:
@@ -72,9 +109,41 @@ class AgeGraphRepository:
         if not properties:
             return ""
         entries = [
-            f"{key}: {cls._age_literal(value)}" for key, value in properties.items()
+            f"{cls._property_key(key)}: {cls._age_literal(value)}"
+            for key, value in properties.items()
         ]
         return " {" + ", ".join(entries) + "}"
+
+    @staticmethod
+    def _sql_literal(value: str) -> str:
+        """Quote a value as a PostgreSQL string literal (standard_conforming_strings)."""
+        if not isinstance(value, str):
+            raise ValueError("SQL literal value must be a string")
+        return "'" + value.replace("'", "''") + "'"
+
+    @staticmethod
+    def _graph_literal(graph_name: str) -> str:
+        """Quote a graph name as a SQL string literal."""
+        if not graph_name:
+            raise ValueError("graph_name must not be empty")
+        return AgeGraphRepository._sql_literal(graph_name)
+
+    @classmethod
+    def _cypher_source(cls, graph_name: str, body: str) -> str:
+        """Wrap a Cypher body in a collision-free PostgreSQL dollar-quoted tag."""
+        tag = "$age$"
+        suffix = 0
+        while tag in body:
+            suffix += 1
+            tag = f"$age{suffix}$"
+        return f"cypher({cls._graph_literal(graph_name)}, {tag}{body}{tag})"
+
+    @staticmethod
+    def _quoted_identifier(value: str) -> str:
+        """Quote a PostgreSQL identifier, doubling embedded double quotes."""
+        if not value:
+            raise ValueError("identifier must not be empty")
+        return '"' + value.replace('"', '""') + '"'
 
     @classmethod
     def _claim_clause(cls, variable: str, knowledge_base_id: str) -> str:
@@ -129,25 +198,45 @@ class AgeGraphRepository:
     def _parse_agtype(value: str) -> Any:
         """Parse a raw `agtype` column value into a plain Python value.
 
-        Apache Age returns vertex/edge columns as a JSON object literal suffixed
-        with its Cypher type, e.g. `{"id": ..., "label": ..., "properties": {...}}::vertex`
-        or `{"id": ..., "start_id": ..., "end_id": ..., "label": ..., "properties": {...}}::edge`.
-        Strips a trailing `::vertex`/`::edge` suffix (if present) before parsing
-        the remainder as JSON. Scalar columns (e.g. `type(r)`, `label(b)`, `count(*)`)
-        carry no such suffix and parse directly into a str/int.
-
-        Args:
-            value: The raw string returned by psycopg for an `agtype` column.
-
-        Returns:
-            The parsed value: a dict for a vertex/edge, or a scalar for a scalar column.
+        Apache Age 1.8 appends type annotations such as `::vertex`, `::edge`,
+        `::numeric` and `::path` to values (including nested numeric property
+        values). Strip those annotations outside string literals before JSON
+        decoding; annotations inside strings are data and are preserved.
         """
-        text = value
-        for suffix in ("::vertex", "::edge"):
-            if text.endswith(suffix):
-                text = text[: -len(suffix)]
-                break
-        return json.loads(text)
+        text = value.decode("utf-8") if isinstance(value, (bytes, bytearray)) else str(value)
+        out: list[str] = []
+        in_string = False
+        escaped = False
+        index = 0
+        while index < len(text):
+            char = text[index]
+            if in_string:
+                out.append(char)
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                index += 1
+                continue
+            if char == '"':
+                in_string = True
+                out.append(char)
+                index += 1
+                continue
+            if char == ":" and index + 1 < len(text) and text[index + 1] == ":":
+                end = index + 2
+                while end < len(text) and (
+                    text[end].isalnum() or text[end] in ("_", ".")
+                ):
+                    end += 1
+                if end > index + 2:
+                    index = end
+                    continue
+            out.append(char)
+            index += 1
+        return json.loads("".join(out))
 
     async def create_graph(self, graph_name: str) -> str:
         """Create a new Apache Age graph in the database.
@@ -161,7 +250,7 @@ class AgeGraphRepository:
         Raises:
             Exception: If the graph already exists or if the database operation fails.
         """
-        query = f"SELECT * FROM ag_catalog.create_graph('{graph_name}');"
+        query = f"SELECT * FROM ag_catalog.create_graph({self._graph_literal(graph_name)});"
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
         return query
@@ -181,7 +270,7 @@ class AgeGraphRepository:
         Raises:
             Exception: If the graph does not exist or if the database operation fails.
         """
-        query = f"SELECT * FROM ag_catalog.drop_graph('{graph_name}', true);"
+        query = f"SELECT * FROM ag_catalog.drop_graph({self._graph_literal(graph_name)}, true);"
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
         return query
@@ -195,7 +284,10 @@ class AgeGraphRepository:
         Returns:
             True if the graph exists, False otherwise.
         """
-        query = f"SELECT 1 FROM ag_catalog.ag_graph WHERE name = '{graph_name}';"
+        query = (
+            "SELECT 1 FROM ag_catalog.ag_graph "
+            f"WHERE name = {self._graph_literal(graph_name)};"
+        )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
         result = await cursor.fetchone()
@@ -236,17 +328,21 @@ class AgeGraphRepository:
         exists_query = (
             "SELECT 1 FROM ag_catalog.ag_label l "
             "JOIN ag_catalog.ag_graph g ON l.graph = g.graphid "
-            f"WHERE g.name = '{graph_name}' AND l.name = '{label}';"
+            f"WHERE g.name = {self._graph_literal(graph_name)} "
+            f"AND l.name = {self._sql_literal(label)};"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(exists_query)
         if (await cursor.fetchone()) is not None:
             return
         await cursor.execute(
-            f"SELECT ag_catalog.{create_function}('{graph_name}', '{label}');"
+            f"SELECT ag_catalog.{create_function}("
+            f"{self._graph_literal(graph_name)}, {self._sql_literal(label)});"
         )
+        graph_identifier = self._quoted_identifier(graph_name)
+        label_identifier = self._quoted_identifier(label)
         await cursor.execute(
-            f'CREATE INDEX ON "{graph_name}"."{label}" USING gin (properties) '
+            f"CREATE INDEX ON {graph_identifier}.{label_identifier} USING gin (properties) "
             "WITH (fastupdate = off);"
         )
 
@@ -278,9 +374,13 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
-        label_filter = f" WHERE n: {label}" if label else ""
+        if label:
+            self._validate_label(label)
+            pattern = f"(n:{label})"
+        else:
+            pattern = "(n)"
         query = (
-            f"SELECT * FROM cypher('{graph_name}', $$ MATCH (n{label_filter}) RETURN n $$) "
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH {pattern} RETURN n')} "
             "AS (n agtype);"
         )
         cursor = self.pg_connection.cursor()
@@ -300,11 +400,12 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
-        node_properties = dict(properties)
+        self._validate_label(label)
+        node_properties = self._without_claims(dict(properties))
         properties_literal = self._age_properties_literal(node_properties)
         query = (
-            f"SELECT * FROM cypher('{graph_name}', $$ CREATE (n:{label}{properties_literal}) "
-            f"RETURN n $$) AS (v agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'CREATE (n:{label}{properties_literal}) RETURN n')} "
+            "AS (v agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -358,9 +459,8 @@ class AgeGraphRepository:
             f"{self._claim_clause('n', knowledge_base_id)} " if knowledge_base_id else ""
         )
         query = (
-            f"SELECT * FROM cypher('{graph_name}', $$ "
-            f"MERGE (n:{label}{identity_literal}) SET n += {props_literal} "
-            f"{claim}RETURN n $$) AS (n agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MERGE (n:{label}{identity_literal}) SET n += {props_literal} {claim}RETURN n')} "
+            "AS (n agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -381,11 +481,16 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
+        properties = self._without_claims(properties)
         props = self._age_properties_literal(properties)
-        query = (
-            f'SELECT * FROM cypher(\'{graph_name}\', $$ MATCH (n {{id:"{node_id}"}}) '
-            f"SET n += {props} RETURN n $$) AS (v agtype);"
+        identity_literal = self._age_properties_literal({"id": node_id})
+        match_clause = f"MATCH (n{identity_literal})"
+        body = (
+            f"{match_clause} SET n += {props} RETURN n"
+            if props
+            else f"{match_clause} RETURN n"
         )
+        query = f"SELECT * FROM {self._cypher_source(graph_name, body)} AS (v agtype);"
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
         return query
@@ -402,9 +507,10 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
+        identity_literal = self._age_properties_literal({"id": node_id})
         query = (
-            f'SELECT * FROM cypher(\'{graph_name}\', $$ MATCH (n {{id:"{node_id}"}}) '
-            "DETACH DELETE n RETURN count(n) $$) AS (count agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH (n{identity_literal}) DETACH DELETE n RETURN count(n)')} "
+            "AS (count agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -465,7 +571,7 @@ class AgeGraphRepository:
         queries = []
         for statement in statements:
             query = (
-                f"SELECT * FROM cypher('{graph_name}', $$ {statement} $$) "
+                f"SELECT * FROM {self._cypher_source(graph_name, statement)} "
                 "AS (count agtype);"
             )
             await cursor.execute(query)
@@ -482,10 +588,10 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
-        label_filter = f" WHERE type(r) = '{label}'" if label else ""
+        label_filter = f" WHERE type(r) = {self._age_literal(label)}" if label else ""
         query = (
-            f"SELECT * FROM cypher('{graph_name}', $$ MATCH ()-[r]-() {label_filter} "
-            "RETURN r $$) AS (r agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH ()-[r]-() {label_filter} RETURN r')} "
+            "AS (r agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -527,9 +633,8 @@ class AgeGraphRepository:
             label_filter = f" WHERE type(r) IN [{literal_labels}]"
 
         query = (
-            f"SELECT * FROM cypher('{graph_name}', $$ "
-            f"MATCH (a{id_filter})-[r]-(b){label_filter} "
-            "RETURN a, r, b $$) AS (a agtype, r agtype, b agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH (a{id_filter})-[r]-(b){label_filter} RETURN a, r, b')} "
+            "AS (a agtype, r agtype, b agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -598,9 +703,7 @@ class AgeGraphRepository:
             ("incoming", f"MATCH (a{anchor})<-[r]-(b)"),
         ):
             query = (
-                f"SELECT * FROM cypher('{graph_name}', $$ "
-                f"{pattern} "
-                "RETURN type(r), label(b), count(*) $$) "
+                f"SELECT * FROM {self._cypher_source(graph_name, f'{pattern} RETURN type(r), label(b), count(*)')} "
                 "AS (relationship agtype, neighbor_label agtype, count agtype);"
             )
             await cursor.execute(query)
@@ -711,6 +814,11 @@ class AgeGraphRepository:
             A list of `(source, relationship, target)` tuples, each a plain
             dict parsed from the vertex/edge `agtype` payload.
         """
+        self._validate_label(label)
+        if source_label:
+            self._validate_label(source_label)
+        if target_label:
+            self._validate_label(target_label)
         source_label_filter = f":{source_label}" if source_label else ""
         target_label_filter = f":{target_label}" if target_label else ""
         source_id_filter = (
@@ -722,11 +830,8 @@ class AgeGraphRepository:
         properties_filter = self._age_properties_literal(properties or {})
 
         query = (
-            f"SELECT * FROM cypher('{graph_name}', $$ "
-            f"MATCH (a{source_label_filter}{source_id_filter})"
-            f"-[r:{label}{properties_filter}]->"
-            f"(b{target_label_filter}{target_id_filter}) "
-            "RETURN a, r, b $$) AS (a agtype, r agtype, b agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH (a{source_label_filter}{source_id_filter})-[r:{label}{properties_filter}]->(b{target_label_filter}{target_id_filter}) RETURN a, r, b')} "
+            "AS (a agtype, r agtype, b agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -761,11 +866,15 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
-        properties_literal = self._age_properties_literal(properties or {})
+        self._validate_label(label)
+        properties_literal = self._age_properties_literal(
+            self._without_claims(properties or {})
+        )
+        source_id_literal = self._age_properties_literal({"id": source_node_id})
+        target_id_literal = self._age_properties_literal({"id": target_node_id})
         query = (
-            f'SELECT * FROM cypher(\'{graph_name}\', $$ MATCH (a {{id:"{source_node_id}"}}), '
-            f'(b {{id:"{target_node_id}"}}) CREATE (a)-[:{label}{properties_literal}]->(b) '
-            "RETURN a, b $$) AS (a agtype, b agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH (a{source_id_literal}), (b{target_id_literal}) CREATE (a)-[:{label}{properties_literal}]->(b) RETURN a, b')} "
+            "AS (a agtype, b agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -822,11 +931,11 @@ class AgeGraphRepository:
         claim = (
             f"{self._claim_clause('r', knowledge_base_id)} " if knowledge_base_id else ""
         )
+        source_id_literal = self._age_properties_literal({"id": source_node_id})
+        target_id_literal = self._age_properties_literal({"id": target_node_id})
         query = (
-            f'SELECT * FROM cypher(\'{graph_name}\', $$ MATCH (a {{id:"{source_node_id}"}}), '
-            f'(b {{id:"{target_node_id}"}}) '
-            f"MERGE (a)-[r:{label}{identity_literal}]->(b) "
-            f"{set_properties}{claim}RETURN r $$) AS (r agtype);"
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH (a{source_id_literal}), (b{target_id_literal}) MERGE (a)-[r:{label}{identity_literal}]->(b) {set_properties}{claim}RETURN r')} "
+            "AS (r agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
@@ -854,11 +963,21 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
+        self._validate_label(label)
+        self._validate_label(label)
+        properties = self._without_claims(properties)
         props = self._age_properties_literal(properties)
-        query = (
-            f'SELECT * FROM cypher(\'{graph_name}\', $$ MATCH (a {{id:"{source_node_id}"}})-[r:{label}]->'
-            f'(b {{id:"{target_node_id}"}}) SET r += {props} RETURN r $$) AS (v agtype);'
+        source_id_literal = self._age_properties_literal({"id": source_node_id})
+        target_id_literal = self._age_properties_literal({"id": target_node_id})
+        match_clause = (
+            f"MATCH (a{source_id_literal})-[r:{label}]->(b{target_id_literal})"
         )
+        body = (
+            f"{match_clause} SET r += {props} RETURN r"
+            if props
+            else f"{match_clause} RETURN r"
+        )
+        query = f"SELECT * FROM {self._cypher_source(graph_name, body)} AS (v agtype);"
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)
         return query
@@ -877,9 +996,12 @@ class AgeGraphRepository:
         Returns:
             The SQL query string that was executed.
         """
+        self._validate_label(label)
+        source_id_literal = self._age_properties_literal({"id": source_node_id})
+        target_id_literal = self._age_properties_literal({"id": target_node_id})
         query = (
-            f'SELECT * FROM cypher(\'{graph_name}\', $$ MATCH (a {{id:"{source_node_id}"}})-[r:{label}]->'
-            f'(b {{id:"{target_node_id}"}}) DELETE r RETURN count(r) $$) AS (count agtype);'
+            f"SELECT * FROM {self._cypher_source(graph_name, f'MATCH (a{source_id_literal})-[r:{label}]->(b{target_id_literal}) DELETE r RETURN count(r)')} "
+            "AS (count agtype);"
         )
         cursor = self.pg_connection.cursor()
         await cursor.execute(query)

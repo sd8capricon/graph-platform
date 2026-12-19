@@ -12,7 +12,11 @@ interface AuthLayoutProps {
 
 export function AuthLayout({ title, description, children, footer }: AuthLayoutProps) {
   return (
-    <div className="relative flex min-h-svh flex-col items-center justify-center gap-6 p-4 sm:p-6">
+    <main
+      id="main"
+      tabIndex={-1}
+      className="relative flex min-h-svh flex-col items-center justify-center gap-6 p-4 outline-none sm:p-6"
+    >
       {/*
         These pages have no topbar, so the toggle is pinned to the corner rather
         than sitting left of the avatar as it does in `AppShell`. It is first in
@@ -34,6 +38,6 @@ export function AuthLayout({ title, description, children, footer }: AuthLayoutP
         {children}
       </div>
       {footer ? <p className="text-sm text-muted-foreground">{footer}</p> : null}
-    </div>
+    </main>
   )
 }

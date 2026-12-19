@@ -164,6 +164,7 @@ export function ModelsPage() {
                 models={collection.page}
                 organizationId={organizationId}
                 activeEmbeddingModelId={organizationQuery.data?.activeEmbeddingModelId ?? null}
+                organizationLoaded={!organizationQuery.isPending && !organizationQuery.isError}
                 canAuthor={canAuthor}
                 onDelete={setDeleting}
               />

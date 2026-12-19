@@ -71,6 +71,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : IdentityUser
     /// <summary>Files tracked within an <see cref="IndexJob"/>.</summary>
     public DbSet<IndexFile> IndexFiles => Set<IndexFile>();
 
+    /// <summary>Durable graph/side-table cleanup requests surviving API row deletion.</summary>
+    public DbSet<CleanupJob> CleanupJobs => Set<CleanupJob>();
+
     /// <inheritdoc />
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -327,6 +330,45 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : IdentityUser
                 .WithMany()
                 .HasForeignKey(entity => entity.KnowledgeBaseId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        builder.Entity<CleanupJob>(job =>
+        {
+            job.ToTable("cleanup_job");
+            job.HasKey(entity => entity.Id);
+            job.Property(entity => entity.Id)
+                .HasColumnName("id")
+                .HasMaxLength(CleanupJob.IdMaxLength);
+            job.Property(entity => entity.OrganizationId)
+                .HasColumnName("organization_id")
+                .HasMaxLength(Organization.IdMaxLength)
+                .IsRequired();
+            job.Property(entity => entity.KnowledgeBaseId)
+                .HasColumnName("knowledge_base_id")
+                .HasMaxLength(KnowledgeBase.IdMaxLength);
+            job.Property(entity => entity.GraphName)
+                .HasColumnName("graph_name")
+                .HasMaxLength(CleanupJob.IdMaxLength)
+                .IsRequired();
+            job.Property(entity => entity.Kind)
+                .HasColumnName("kind")
+                .HasMaxLength(Converters.EnumMaxLength)
+                .HasConversion(Converters.SnakeCaseEnum<CleanupJobKind>())
+                .IsRequired();
+            job.Property(entity => entity.Status)
+                .HasColumnName("status")
+                .HasMaxLength(Converters.EnumMaxLength)
+                .HasConversion(Converters.SnakeCaseEnum<CleanupJobStatus>())
+                .IsRequired();
+            job.Property(entity => entity.Error).HasColumnName("error");
+            job.Property(entity => entity.CreatedAtUtc).HasColumnName("created_at").IsRequired();
+            job.Property(entity => entity.StartedAtUtc).HasColumnName("started_at");
+            job.Property(entity => entity.CompletedAtUtc).HasColumnName("completed_at");
+
+            job.HasIndex(entity => entity.OrganizationId)
+                .HasDatabaseName("IX_cleanup_job_organization_id");
+            job.HasIndex(entity => new { entity.Status, entity.CreatedAtUtc })
+                .HasDatabaseName("IX_cleanup_job_status_created_at");
         });
 
         builder.Entity<IndexFile>(file =>

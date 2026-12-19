@@ -8,12 +8,12 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "celery>=5.5",
+    "celery>=5.7.0",
     "common",
-    "psycopg[binary]>=3.2",
-    "python-dotenv>=1.2.3",
-    "redis>=6.2",
-    "sqlalchemy[asyncio]>=2.0.42",
+    "psycopg[binary]>=3.3.10",
+    "python-dotenv>=1.2.4",
+    "redis>=8.2.1",
+    "sqlalchemy[asyncio]>=2.1.10",
 ]
 
 [project.scripts]
@@ -31,7 +31,8 @@ common = { path = "../common", editable = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [build-system]
-requires = ["uv_build>=0.12.10,<0.13.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"

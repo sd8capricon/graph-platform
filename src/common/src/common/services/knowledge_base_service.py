@@ -89,6 +89,10 @@ class KnowledgeBaseService:
             )
         if not knowledge_base_id:
             raise ValueError("knowledge_base_id is required when deleting a knowledge base")
+        if not organization_id:
+            raise ValueError(
+                "organization_id is required when deleting a knowledge base"
+            )
 
         queries: list[str] = []
         if await self.repository.graph_exists(graph_name):
@@ -186,6 +190,10 @@ class KnowledgeBaseService:
         """
         if not graph_name:
             raise ValueError("graph_name is required when deleting an Apache Age graph")
+        if not organization_id:
+            raise ValueError(
+                "organization_id is required when deleting an Apache Age graph"
+            )
 
         query: str | None = None
         if await self.repository.graph_exists(graph_name):
@@ -249,6 +257,19 @@ class KnowledgeBaseService:
             A list of the surviving GraphSchemaRegistryDTOs the id was removed from.
             Rows deleted because they had no remaining contributor are not included.
         """
+        if not graph_name:
+            raise ValueError(
+                "graph_name is required when deleting graph schema registry rows"
+            )
+        if not organization_id:
+            raise ValueError(
+                "organization_id is required when deleting graph schema registry rows"
+            )
+        if not knowledge_base_id:
+            raise ValueError(
+                "knowledge_base_id is required when deleting graph schema registry rows"
+            )
+
         rows = (
             (
                 await session.execute(

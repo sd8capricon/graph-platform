@@ -94,7 +94,14 @@ public class OrganizationsController(
         );
 
         db.Organizations.Add(organization);
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            return Conflict(DuplicateName(name));
+        }
 
         return StatusCode(StatusCodes.Status201Created, organization.ToDto());
     }
@@ -168,7 +175,14 @@ public class OrganizationsController(
         }
 
         organization.Name = name;
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            return Conflict(DuplicateName(name));
+        }
 
         return Ok(organization.ToDto());
     }
@@ -216,6 +230,22 @@ public class OrganizationsController(
             .Files.Where(file => file.OrganizationId == organizationId)
             .ToListAsync(cancellationToken);
         await files.RemoveAsync(organizationFiles, cancellationToken);
+
+        // Deleting the organization cascades its API rows (knowledge bases, memberships, models,
+        // active jobs), but not the AGE graph or Python-owned embedding tables. Add a durable,
+        // FK-free cleanup request in the same save so the worker drops the whole org graph later.
+        db.CleanupJobs.Add(
+            new CleanupJob
+            {
+                Id = Guid.NewGuid().ToString(),
+                OrganizationId = organizationId,
+                KnowledgeBaseId = null,
+                GraphName = GraphNames.ForOrganization(organizationId),
+                Kind = CleanupJobKind.Organization,
+                Status = CleanupJobStatus.Queued,
+                CreatedAtUtc = DateTimeOffset.UtcNow,
+            }
+        );
 
         db.Organizations.Remove(organization);
         await db.SaveChangesAsync(cancellationToken);
@@ -315,7 +345,19 @@ public class OrganizationsController(
         };
 
         db.UserOrganizations.Add(membership);
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            return Conflict(
+                CreateProblem(
+                    StatusCodes.Status409Conflict,
+                    "That user is already a member of this organization."
+                )
+            );
+        }
 
         // The navigation is not loaded by the insert, and MemberDto needs the member's email.
         membership.User = user;
@@ -354,6 +396,9 @@ public class OrganizationsController(
             return Forbid();
         }
 
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await AcquireGovernanceLockAsync(organizationId, cancellationToken);
+
         var membership = await db
             .UserOrganizations.Include(candidate => candidate.User)
             .FirstOrDefaultAsync(
@@ -378,6 +423,7 @@ public class OrganizationsController(
 
         membership.Role = newRole;
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
 
         return Ok(membership.ToDto());
     }
@@ -411,6 +457,9 @@ public class OrganizationsController(
             return Forbid();
         }
 
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await AcquireGovernanceLockAsync(organizationId, cancellationToken);
+
         var membership = await db.UserOrganizations.FirstOrDefaultAsync(
             candidate => candidate.UserId == userId && candidate.OrganizationId == organizationId,
             cancellationToken
@@ -431,6 +480,7 @@ public class OrganizationsController(
 
         db.UserOrganizations.Remove(membership);
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
 
         return NoContent();
     }
@@ -501,11 +551,11 @@ public class OrganizationsController(
             );
         }
 
-        if (!model.Supports(ModelType.Embedding))
+        if (!model.Supports(ModelType.Embedding) || model.EmbeddingDimension is null)
         {
             ModelState.AddModelError(
                 nameof(SetActiveEmbeddingModelRequest.ModelId),
-                "The selected model does not declare the 'embedding' capability."
+                "The selected model must declare the 'embedding' capability and an embedding dimension."
             );
             return ValidationProblem(ModelState);
         }
@@ -514,6 +564,23 @@ public class OrganizationsController(
         await db.SaveChangesAsync(cancellationToken);
 
         return Ok(organization.ToDto());
+    }
+
+    private async Task AcquireGovernanceLockAsync(
+        string organizationId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!db.Database.IsNpgsql())
+        {
+            return;
+        }
+
+        await db.Database.ExecuteSqlRawAsync(
+            "SELECT pg_advisory_xact_lock(hashtext({0}))",
+            [organizationId],
+            cancellationToken
+        );
     }
 
     private Task<int> CountAdminsAsync(string organizationId, CancellationToken cancellationToken) =>

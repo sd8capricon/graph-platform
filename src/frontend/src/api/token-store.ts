@@ -34,7 +34,9 @@ function read(): StoredSession | null {
 }
 
 function emit(session: StoredSession | null) {
+  const previous = cached
   cached = session
+  if (previous === session) return
   for (const listener of listeners) listener(session)
 }
 

@@ -306,3 +306,31 @@ async def test_large_files_stream_in_both_directions(storage):
     assert (await provider.get_metadata(KEY)).size == LARGE_FILE_SIZE
     assert download_digest.hexdigest() == upload_digest.hexdigest()
     assert chunks >= LARGE_FILE_SIZE // chunk_size
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("a\n", "x"),
+        ("note", "a\nb"),
+        ("note", "a\x00b"),
+    ],
+)
+async def test_metadata_rejects_control_characters_and_trailing_newline_names(storage, name, value):
+    provider, _ = storage
+
+    with pytest.raises(Exception) as error:
+        await provider.upload(KEY, b"x", metadata={name: value})
+    assert error.type.__name__ == "InvalidStorageKeyError"
+
+
+async def test_download_rejects_non_positive_chunk_size(storage):
+    provider, _ = storage
+    await provider.upload(KEY, b"abc")
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        async for _ in provider.download(KEY, chunk_size=0):
+            pass
+    with pytest.raises(ValueError, match="chunk_size"):
+        async for _ in provider.download(KEY, chunk_size=-1):
+            pass

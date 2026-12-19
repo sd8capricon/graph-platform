@@ -14,7 +14,7 @@ interface OrganizationCardProps {
 
 export function OrganizationCard({ organization, membership }: OrganizationCardProps) {
   return (
-    <Card className="transition-colors hover:border-primary/40">
+    <Card className="relative transition-colors hover:border-primary/40">
       <CardHeader>
         <CardTitle className="flex min-w-0 items-center gap-2">
           <Building2 className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />

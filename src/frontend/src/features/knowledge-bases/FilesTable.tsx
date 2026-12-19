@@ -37,7 +37,7 @@ export function FilesTable({
         variant="ghost"
         size="icon"
         className="size-8"
-        disabled={downloadingId === file.id}
+        disabled={downloadingId !== null}
         onClick={() => onDownload(file)}
       >
         {downloadingId === file.id ? (

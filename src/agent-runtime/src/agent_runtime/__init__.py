@@ -28,8 +28,14 @@ DEMO_ATTACHED_KB_IDS = ["b7c9e1a4-3f28-4d65-9e07-1a2b3c4d5e6f"]
 
 
 def chat_model() -> Model | None:
-    """Return the configured thinking/chat provider, or `None` when none is set."""
-    return next((m for m in settings.models if ModelType.THINKING in m.type), None)
+    """Return the configured chat provider, or `None` when none is set.
+
+    Embedding capability is exclusive of the chat capabilities (`vision` /
+    `thinking`), so every non-embedding model is a valid chat model.
+    """
+    return next(
+        (m for m in settings.models if ModelType.EMBEDDING not in m.type), None
+    )
 
 
 def embedding_model() -> Model | None:
@@ -51,11 +57,14 @@ async def check_agent(session: AsyncSession, repository: AgeGraphRepository) -> 
     from langchain.messages import HumanMessage
 
     from agent_runtime.context import AgentContext
-    from agent_runtime.deep_agent import build_deep_agent
     from agent_runtime.react_agent import build_react_agent
 
-    deep_agent = build_deep_agent(chat_model(), name="deep_graph_agent")
-    react_agent = build_react_agent(chat_model(), name="react_graph_agent")
+    chat = chat_model()
+    if chat is None:
+        raise ValueError(
+            "no chat model configured; add a non-embedding model to the YAML config"
+        )
+    react_agent = build_react_agent(chat, name="react_graph_agent")
     context = AgentContext(
         organization_id=DEMO_ORGANIZATION_ID,
         graph_name=DEMO_GRAPH_NAME,
@@ -112,8 +121,11 @@ async def run() -> None:
 
 def main() -> None:
     """Load environment/config and run the agent smoke test."""
+    from agent_runtime.config import configure_agent_runtime_logging
+
     load_dotenv()
     load_config()
+    configure_agent_runtime_logging()
     asyncio.run(run())
 
 

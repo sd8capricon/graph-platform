@@ -81,6 +81,7 @@ export function ModelDetailPage() {
     model,
     canAuthor,
     organizationQuery.data?.activeEmbeddingModelId ?? null,
+    !organizationQuery.isPending && !organizationQuery.isError,
   )
 
   return (

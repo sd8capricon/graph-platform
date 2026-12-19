@@ -50,7 +50,35 @@ async def upsert_schema_registry(
     """
     persisted: list[GraphSchemaRegistry] = []
 
+    # Collapse duplicate keys (same label repeated across files in one job)
+    # before querying/embedding so one row and one vector computation are done.
+    collapsed: dict[tuple[str, str, str, str], GraphSchemaRegistryDTO] = {}
     for record in records:
+        record_type = (
+            record.type.value if isinstance(record.type, SchemaType) else str(record.type)
+        )
+        key = (record.organization_id, record.graph_name, record_type, record.name)
+        existing_record = collapsed.get(key)
+        if existing_record is None:
+            collapsed[key] = record
+            continue
+        collapsed[key] = existing_record.model_copy(
+            update={
+                "description": existing_record.description or record.description,
+                "aliases": sorted(set(existing_record.aliases) | set(record.aliases)),
+                "properties": sorted(
+                    set(existing_record.properties) | set(record.properties)
+                ),
+                "knowledge_base_ids": sorted(
+                    set(existing_record.knowledge_base_ids)
+                    | set(record.knowledge_base_ids)
+                ),
+                "source_label": existing_record.source_label or record.source_label,
+                "target_label": existing_record.target_label or record.target_label,
+            }
+        )
+
+    for record in collapsed.values():
         existing = (
             await session.execute(
                 select(GraphSchemaRegistry).where(
@@ -80,7 +108,8 @@ async def upsert_schema_registry(
             persisted.append(row)
             continue
 
-        existing.description = record.description
+        if record.description:
+            existing.description = record.description
         existing.aliases = sorted(set(existing.aliases) | set(record.aliases))
         existing.properties = sorted(
             set(existing.properties) | set(record.properties)
@@ -139,7 +168,17 @@ async def upsert_node_embeddings(
     """
     persisted: list[NodeEmbedding] = []
 
+    collapsed_nodes: dict[tuple[str, str, str, str], NodeEmbeddingDTO] = {}
     for record in records:
+        key = (
+            record.organization_id,
+            record.graph_name,
+            record.knowledge_base_id,
+            record.node_id,
+        )
+        collapsed_nodes.setdefault(key, record)
+
+    for record in collapsed_nodes.values():
         existing = (
             await session.execute(
                 select(NodeEmbedding).where(

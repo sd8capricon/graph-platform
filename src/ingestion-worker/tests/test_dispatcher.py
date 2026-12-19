@@ -150,3 +150,33 @@ def test_dispatcher_publishes_the_entry_task_for_the_job_kind(monkeypatch):
         (EXTRACT_ONTOLOGY_TASK_NAME, ["job-1"]),
         (UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME, ["job-2"]),
     ]
+
+
+async def test_dispatch_cleanup_jobs_claims_marks_running_and_publishes():
+    from datetime import UTC, datetime
+
+    from ingestion_worker.cleanup_store import CleanupJobStore
+    from ingestion_worker.dispatcher import dispatch_cleanup_jobs
+    from ingestion_worker.models.cleanup_job import CleanupJob
+
+    engine = await _engine()
+    async with AsyncSession(engine) as session:
+        await session.execute(
+            insert(CleanupJob).values(
+                id="cleanup-1",
+                organization_id="org-1",
+                knowledge_base_id="kb-1",
+                graph_name="demo_graph",
+                kind="knowledge_base",
+                status="queued",
+                created_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+        published = []
+        ids = await dispatch_cleanup_jobs(session, published.append)
+        assert ids == ["cleanup-1"]
+        assert published == ["cleanup-1"]
+        assert (await CleanupJobStore(session).get_job("cleanup-1")).status == "running"
+
+    await engine.dispose()

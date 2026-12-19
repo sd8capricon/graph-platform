@@ -609,4 +609,45 @@ public class KnowledgeBaseEndpointTests(GraphPlatformApiFactory factory)
         );
         Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
     }
+
+    [Fact]
+    public async Task Deleting_a_failed_knowledge_base_queues_a_durable_graph_cleanup_job()
+    {
+        var admin = await factory.SignupAsync();
+        var organization = await factory.CreateOrganizationAsync(admin.AccessToken);
+        using var client = factory.AuthedClient(admin.AccessToken);
+        await factory.SetActiveEmbeddingModelAsync(admin.AccessToken, organization.Id);
+        var knowledgeBase = await CreateDraftWithFileAsync(client, organization.Id);
+        await PublishAsync(client, organization.Id, knowledgeBase.Id);
+        await CompleteActiveJobAsync(
+            knowledgeBase.Id,
+            KnowledgeBaseState.Failed,
+            IndexJobStatus.Failed
+        );
+
+        using var delete = await client.DeleteAsync(
+            $"/api/organizations/{organization.Id}/knowledge-bases/{knowledgeBase.Id}"
+        );
+        Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.False(
+            await db.KnowledgeBases.AnyAsync(row => row.Id == knowledgeBase.Id)
+        );
+        var cleanup = Assert.Single(
+            await db
+                .CleanupJobs.AsNoTracking()
+                .Where(row => row.OrganizationId == organization.Id)
+                .ToListAsync()
+        );
+        Assert.Equal(organization.Id, cleanup.OrganizationId);
+        Assert.Equal(knowledgeBase.Id, cleanup.KnowledgeBaseId);
+        Assert.Equal(CleanupJobKind.KnowledgeBase, cleanup.Kind);
+        Assert.Equal(CleanupJobStatus.Queued, cleanup.Status);
+        Assert.Equal(
+            GraphPlatform.Api.Services.GraphNames.ForOrganization(organization.Id),
+            cleanup.GraphName
+        );
+    }
 }

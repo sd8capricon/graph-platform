@@ -109,6 +109,11 @@ app.conf.update(
             "queue": "q.graph",
             "routing_key": "ingestion.graph",
         },
+        # API-initiated deletion cleanups are graph mutations on the same queue.
+        "ingestion_worker.tasks.run_cleanup_job": {
+            "queue": "q.graph",
+            "routing_key": "ingestion.graph",
+        },
         "ingestion_worker.dispatcher.dispatch_queued_jobs": {
             "queue": "q.ontology",
             "routing_key": "ingestion.ontology",

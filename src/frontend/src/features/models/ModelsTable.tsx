@@ -26,6 +26,7 @@ interface ModelsTableProps {
   models: ModelDto[]
   organizationId: string
   activeEmbeddingModelId: string | null
+  organizationLoaded: boolean
   canAuthor: boolean
   onDelete: (model: ModelDto) => void
 }
@@ -34,6 +35,7 @@ export function ModelsTable({
   models,
   organizationId,
   activeEmbeddingModelId,
+  organizationLoaded,
   canAuthor,
   onDelete,
 }: ModelsTableProps) {
@@ -54,14 +56,26 @@ export function ModelsTable({
     model.id === activeEmbeddingModelId ? (
       <Tooltip>
         <TooltipTrigger asChild>
-          <Star className="size-4 fill-amber-400 text-amber-500" aria-hidden="true" />
+          <span
+            tabIndex={0}
+            role="img"
+            aria-label="Active embedding model"
+            className="inline-flex rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            <Star className="size-4 fill-amber-400 text-amber-500" aria-hidden="true" />
+          </span>
         </TooltipTrigger>
         <TooltipContent>Active embedding model</TooltipContent>
       </Tooltip>
     ) : null
 
   const rowActions = (model: ModelDto) => {
-    const reason = deleteReasonFor(model, canAuthor, activeEmbeddingModelId)
+    const reason = deleteReasonFor(
+      model,
+      canAuthor,
+      activeEmbeddingModelId,
+      organizationLoaded,
+    )
     return (
       <DropdownMenu>
         <DropdownMenuTrigger asChild>

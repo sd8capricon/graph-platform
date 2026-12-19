@@ -1,7 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using GraphPlatform.Api.Data;
 using GraphPlatform.Api.Dtos;
 using GraphPlatform.Api.Models;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace GraphPlatform.Api.Tests;
 
@@ -279,5 +282,38 @@ public class OrganizationEndpointTests(GraphPlatformApiFactory factory)
         // The organization is gone, so its model endpoints are no longer reachable at all.
         var models = await client.GetAsync($"/api/organizations/{organization.Id}/models");
         Assert.Equal(HttpStatusCode.NotFound, models.StatusCode);
+    }
+
+    [Fact]
+    public async Task Deleting_an_organization_queues_whole_graph_cleanup_that_survives_the_delete()
+    {
+        var admin = await factory.SignupAsync();
+        var organization = await factory.CreateOrganizationAsync(admin.AccessToken);
+
+        using var client = factory.AuthedClient(admin.AccessToken);
+        using var delete = await client.DeleteAsync(
+            $"/api/organizations/{organization.Id}"
+        );
+        Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
+
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.False(
+            await db.Organizations.AnyAsync(row => row.Id == organization.Id)
+        );
+        var cleanup = Assert.Single(
+            await db
+                .CleanupJobs.AsNoTracking()
+                .Where(row => row.OrganizationId == organization.Id)
+                .ToListAsync()
+        );
+        Assert.Equal(organization.Id, cleanup.OrganizationId);
+        Assert.Null(cleanup.KnowledgeBaseId);
+        Assert.Equal(CleanupJobKind.Organization, cleanup.Kind);
+        Assert.Equal(CleanupJobStatus.Queued, cleanup.Status);
+        Assert.Equal(
+            GraphPlatform.Api.Services.GraphNames.ForOrganization(organization.Id),
+            cleanup.GraphName
+        );
     }
 }

@@ -13,6 +13,18 @@ using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Honor the documented JWT_SIGNING_KEY environment variable when the
+// hierarchical Jwt__SigningKey key has not been set directly.
+if (
+    string.IsNullOrWhiteSpace(builder.Configuration["Jwt:SigningKey"])
+    && !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("JWT_SIGNING_KEY"))
+)
+{
+    builder.Configuration["Jwt:SigningKey"] = Environment.GetEnvironmentVariable(
+        "JWT_SIGNING_KEY"
+    );
+}
+
 // Fail fast rather than booting an API whose every request would 401 on an unusable token config.
 var jwtOptions =
     builder.Configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>() ?? new JwtOptions();

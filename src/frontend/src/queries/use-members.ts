@@ -1,7 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { membersApi } from '@/api/endpoints/members'
-import type { AddMemberRequest, MemberDto, OrganizationRole } from '@/api/types'
+import type {
+  AddMemberRequest,
+  MemberDto,
+  OrganizationRole,
+  UserDto,
+} from '@/api/types'
 import { qk } from '@/queries/keys'
 
 export function useMembersQuery(organizationId: string | undefined) {
@@ -58,6 +63,23 @@ export function useUpdateMemberRole(organizationId: string) {
       if (context?.previous) queryClient.setQueryData(key, context.previous)
     },
 
+    onSuccess: (_role, input) => {
+      if (input.isSelf) {
+        queryClient.setQueryData<UserDto>(qk.auth.me(), (current) =>
+          current
+            ? {
+                ...current,
+                organizations: current.organizations.map((membership) =>
+                  membership.organizationId === organizationId
+                    ? { ...membership, role: input.role }
+                    : membership,
+                ),
+              }
+            : current,
+        )
+      }
+    },
+
     onSettled: (_data, _error, input) => {
       void queryClient.invalidateQueries({ queryKey: key })
       if (input?.isSelf) void queryClient.invalidateQueries({ queryKey: qk.auth.me() })
@@ -72,7 +94,19 @@ export function useRemoveMember(organizationId: string) {
       membersApi.remove(organizationId, userId),
     onSuccess: (_data, input) => {
       void queryClient.invalidateQueries({ queryKey: qk.orgs.members(organizationId) })
-      if (input.isSelf) void queryClient.invalidateQueries({ queryKey: qk.auth.me() })
+      if (input.isSelf) {
+        queryClient.setQueryData<UserDto>(qk.auth.me(), (current) =>
+          current
+            ? {
+                ...current,
+                organizations: current.organizations.filter(
+                  (membership) => membership.organizationId !== organizationId,
+                ),
+              }
+            : current,
+        )
+        void queryClient.invalidateQueries({ queryKey: qk.auth.me() })
+      }
     },
   })
 }

@@ -254,16 +254,23 @@ export function ModelForm({
                         disabled={disabled}
                         onCheckedChange={(next) => {
                           if (!next) {
+                            if (capability === ModelType.Embedding) {
+                              form.setValue('embeddingDimension', undefined)
+                            }
                             field.onChange(field.value.filter((entry) => entry !== capability))
                             return
                           }
                           // Embedding is a different call shape (litellm's
                           // aembedding() vs. a chat completion), so selecting
                           // one side of the split deselects the other instead
-                          // of allowing both at once.
+                          // of allowing both at once - and clears the hidden
+                          // side's field value so validation does not block on
+                          // an input that is no longer rendered.
                           if (capability === ModelType.Embedding) {
+                            form.setValue('reasoningEffort', undefined)
                             field.onChange([ModelType.Embedding])
                           } else {
+                            form.setValue('embeddingDimension', undefined)
                             field.onChange([
                               ...field.value.filter((entry) => entry !== ModelType.Embedding),
                               capability,

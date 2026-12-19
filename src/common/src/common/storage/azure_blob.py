@@ -187,6 +187,8 @@ class AzureBlobStorage(StorageService):
     async def download(
         self, key: str, *, chunk_size: int = DEFAULT_CHUNK_SIZE
     ) -> AsyncIterator[bytes]:
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than zero")
         validate_key(key)
         blob = self._container.get_blob_client(key)
         try:

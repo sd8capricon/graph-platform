@@ -155,7 +155,19 @@ public class KnowledgeBasesController(
         };
 
         db.KnowledgeBases.Add(knowledgeBase);
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            return Conflict(
+                CreateProblem(
+                    StatusCodes.Status409Conflict,
+                    "A Knowledge Base with that id already exists."
+                )
+            );
+        }
         await InvalidateKnowledgeBaseReadsAsync(organizationId, id);
 
         return CreatedAtAction(
@@ -256,6 +268,25 @@ public class KnowledgeBasesController(
         // The link rows cascade, but File rows and their stored content do not: FileService deletes
         // the content first, so a failure part-way leaves the Knowledge Base in place to retry.
         await files.RemoveAsync(knowledgeBase.Files, cancellationToken);
+
+        // A failed publish may have committed graph nodes/edges/schema before failing. A cleanup
+        // row without a foreign key outlives the API rows so the worker releases that claim.
+        if (knowledgeBase.State == KnowledgeBaseState.Failed)
+        {
+            db.CleanupJobs.Add(
+                new CleanupJob
+                {
+                    Id = Guid.NewGuid().ToString(),
+                    OrganizationId = organizationId,
+                    KnowledgeBaseId = knowledgeBase.Id,
+                    GraphName = GraphNames.ForOrganization(organizationId),
+                    Kind = CleanupJobKind.KnowledgeBase,
+                    Status = CleanupJobStatus.Queued,
+                    CreatedAtUtc = DateTimeOffset.UtcNow,
+                }
+            );
+        }
+
         db.KnowledgeBases.Remove(knowledgeBase);
         await db.SaveChangesAsync(cancellationToken);
         await InvalidateKnowledgeBaseReadsAsync(organizationId, knowledgeBaseId);
@@ -335,9 +366,24 @@ public class KnowledgeBasesController(
             cancellationToken
         );
 
-        // The worker needs the embedding model stamped on the job; reject here rather than let the
-        // job fail asynchronously. Deleting the active model is refused, so a set id always resolves.
-        if (organization.ActiveEmbeddingModelId is null)
+        // The worker needs an active, embedding-capable model stamped on the job;
+        // reject here rather than let the job fail asynchronously. Verify the
+        // referenced row still exists and still declares embedding (an edit can
+        // otherwise have removed the capability while the id stayed active).
+        var activeModel = organization.ActiveEmbeddingModelId is null
+            ? null
+            : await db.ModelConfigs.FirstOrDefaultAsync(
+                candidate =>
+                    candidate.Id == organization.ActiveEmbeddingModelId
+                    && candidate.OrganizationId == organizationId,
+                cancellationToken
+            );
+
+        if (
+            activeModel is null
+            || !activeModel.Supports(ModelType.Embedding)
+            || activeModel.EmbeddingDimension is null
+        )
         {
             return Conflict(
                 CreateProblem(
@@ -357,7 +403,7 @@ public class KnowledgeBasesController(
             Kind = IndexJobKind.Publish,
             Status = IndexJobStatus.Queued,
             TotalFiles = knowledgeBase.Files.Count,
-            EmbeddingModelId = organization.ActiveEmbeddingModelId,
+            EmbeddingModelId = activeModel.Id,
             RequestedBy = UserId,
             CreatedAt = DateTimeOffset.UtcNow,
         };

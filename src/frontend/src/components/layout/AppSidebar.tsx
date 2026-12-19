@@ -55,6 +55,7 @@ export function AppSidebar() {
           to: `/orgs/${organizationId}/settings`,
           label: 'Settings',
           icon: Settings,
+          end: true,
           visible: canGovern,
         },
         {

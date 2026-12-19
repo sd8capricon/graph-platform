@@ -1,9 +1,10 @@
 import * as React from 'react'
-import { ShieldAlert, UserPlus, Users } from 'lucide-react'
+import { UserPlus, Users } from 'lucide-react'
+import { useNavigate } from 'react-router'
 import { toast } from 'sonner'
 
-import { isApiError } from '@/api/errors'
 import { OrganizationRole, type MemberDto } from '@/api/types'
+import { isApiError } from '@/api/errors'
 import { useAuth } from '@/auth/use-auth'
 import { DataToolbar } from '@/components/data/DataToolbar'
 import { ConfirmDialog } from '@/components/feedback/ConfirmDialog'
@@ -37,6 +38,7 @@ export function MembersPage() {
   useDocumentTitle('Members')
   const { organizationId, canGovern } = useCurrentOrg()
   const { user } = useAuth()
+  const navigate = useNavigate()
 
   const { data, isPending, isError, error, refetch } = useMembersQuery(organizationId)
   const updateRole = useUpdateMemberRole(organizationId)
@@ -63,15 +65,35 @@ export function MembersPage() {
     sortKey: 'email',
   })
 
-  if (!canGovern) {
+  if (isPending) {
+    return <TableSkeleton rows={5} columns={4} />
+  }
+
+  if (isError) {
+    return <ErrorState error={error} onRetry={() => void refetch()} />
+  }
+
+  if (data.length === 0) {
     return (
       <EmptyState
-        icon={ShieldAlert}
-        title="Members are managed by an Organization Admin"
-        description="You can see who is in this organization, but only an Organization Admin can change roles or add people."
+        icon={Users}
+        title="No members yet"
+        description="Add someone who has already created an account."
+        action={
+          canGovern ? (
+            <Button onClick={() => setInviteOpen(true)}>
+              <UserPlus aria-hidden="true" />
+              Add member
+            </Button>
+          ) : undefined
+        }
       />
     )
   }
+
+  const adminCount = data.filter(
+    (member) => member.role === OrganizationRole.OrganizationAdmin,
+  ).length
 
   return (
     <>
@@ -79,45 +101,30 @@ export function MembersPage() {
         title="Members"
         description="Roles are per organization and take effect on the member's next request."
         actions={
-          <Button onClick={() => setInviteOpen(true)}>
-            <UserPlus aria-hidden="true" />
-            Add member
-          </Button>
-        }
-      />
-
-      {isPending ? (
-        <TableSkeleton rows={5} columns={4} />
-      ) : isError ? (
-        <ErrorState error={error} onRetry={() => void refetch()} />
-      ) : data.length === 0 ? (
-        <EmptyState
-          icon={Users}
-          title="No members yet"
-          description="Add someone who has already created an account."
-          action={
+          canGovern ? (
             <Button onClick={() => setInviteOpen(true)}>
               <UserPlus aria-hidden="true" />
               Add member
             </Button>
-          }
-        />
-      ) : (
-        <div className="space-y-4">
-          <DataToolbar
-            search={collection.search}
-            onSearchChange={collection.setSearch}
-            searchPlaceholder="Search by name or email…"
-            searchLabel="Search members"
-            matchedCount={collection.matchedCount}
-            totalCount={collection.totalCount}
-            noun="members"
-            isFiltered={collection.isFiltered}
-            onClearFilters={() => {
-              collection.setSearch('')
-              setRoleFilter('all')
-            }}
-          >
+          ) : undefined
+        }
+      />
+
+      <div className="space-y-4">
+        <DataToolbar
+          search={collection.search}
+          onSearchChange={collection.setSearch}
+          searchPlaceholder="Search by name or email…"
+          searchLabel="Search members"
+          matchedCount={collection.matchedCount}
+          totalCount={collection.totalCount}
+          noun="members"
+          isFiltered={collection.isFiltered}
+          onClearFilters={() => {
+            collection.setSearch('')
+            setRoleFilter('all')
+          }}
+        >
             <Select
               value={roleFilter}
               onValueChange={(value) => setRoleFilter(value as RoleFilter)}
@@ -134,53 +141,55 @@ export function MembersPage() {
                 ))}
               </SelectContent>
             </Select>
-          </DataToolbar>
+        </DataToolbar>
 
-          {collection.matchedCount === 0 ? (
-            <EmptyState
-              title="No members match those filters"
-              action={
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    collection.setSearch('')
-                    setRoleFilter('all')
-                  }}
-                >
-                  Clear filters
-                </Button>
-              }
-            />
-          ) : (
-            <MembersTable
-              members={collection.matched}
-              currentUserId={user?.id}
-              canGovern={canGovern}
-              onRoleChange={(member, role) =>
-                updateRole.mutate(
-                  { userId: member.userId, role, isSelf: member.userId === user?.id },
-                  {
-                    onSuccess: () => toast.success('Role updated'),
-                    onError: (mutationError) =>
-                      toast.error(
-                        isApiError(mutationError)
-                          ? (mutationError.detail ?? mutationError.title)
-                          : 'Could not change the role.',
-                      ),
-                  },
-                )
-              }
-              onRemove={setRemoving}
-            />
-          )}
-        </div>
-      )}
+        {collection.matchedCount === 0 ? (
+          <EmptyState
+            title="No members match those filters"
+            action={
+              <Button
+                variant="outline"
+                onClick={() => {
+                  collection.setSearch('')
+                  setRoleFilter('all')
+                }}
+              >
+                Clear filters
+              </Button>
+            }
+          />
+        ) : (
+          <MembersTable
+            members={collection.matched}
+            adminCount={adminCount}
+            currentUserId={user?.id}
+            canGovern={canGovern}
+            onRoleChange={(member, role) =>
+              updateRole.mutate(
+                { userId: member.userId, role, isSelf: member.userId === user?.id },
+                {
+                  onSuccess: () => toast.success('Role updated'),
+                  onError: (mutationError) =>
+                    toast.error(
+                      isApiError(mutationError)
+                        ? (mutationError.detail ?? mutationError.title)
+                        : 'Could not change the role.',
+                    ),
+                },
+              )
+            }
+            onRemove={setRemoving}
+          />
+        )}
+      </div>
 
-      <InviteMemberDialog
-        organizationId={organizationId}
-        open={inviteOpen}
-        onOpenChange={setInviteOpen}
-      />
+      {canGovern ? (
+        <InviteMemberDialog
+          organizationId={organizationId}
+          open={inviteOpen}
+          onOpenChange={setInviteOpen}
+        />
+      ) : null}
 
       <ConfirmDialog
         open={removing !== null}
@@ -198,6 +207,9 @@ export function MembersPage() {
               onSuccess: () => {
                 toast.success('Member removed')
                 setRemoving(null)
+                if (removing.userId === user?.id) {
+                  void navigate('/orgs', { replace: true })
+                }
               },
               onError: (mutationError) => {
                 toast.error(

@@ -172,7 +172,19 @@ public class ModelsController(AppDbContext db, OrganizationAccessService access,
         };
 
         db.ModelConfigs.Add(model);
-        await db.SaveChangesAsync(cancellationToken);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            return Conflict(
+                CreateProblem(
+                    StatusCodes.Status409Conflict,
+                    "A model config with that id already exists."
+                )
+            );
+        }
         await InvalidateModelReadsAsync(organizationId, id);
 
         return StatusCode(StatusCodes.Status201Created, model.ToDto());
@@ -219,6 +231,33 @@ public class ModelsController(AppDbContext db, OrganizationAccessService access,
         if (model is null)
         {
             return NotFound();
+        }
+
+        var isActiveEmbeddingModel = await db.Organizations.AnyAsync(
+            organization =>
+                organization.Id == organizationId
+                && organization.ActiveEmbeddingModelId == modelId,
+            cancellationToken
+        );
+        if (isActiveEmbeddingModel)
+        {
+            var changesIdentityOrCapability =
+                !request.Type.Contains(ModelType.Embedding)
+                || request.EmbeddingDimension != model.EmbeddingDimension
+                || request.Name.Trim() != model.Name
+                || request.Provider.Trim() != model.Provider
+                || request.ConnectionString != model.ConnectionString;
+
+            if (changesIdentityOrCapability)
+            {
+                return Conflict(
+                    CreateProblem(
+                        StatusCodes.Status409Conflict,
+                        "The organization's active embedding model cannot change its embedding capability, dimension, model name, provider or endpoint.",
+                        "Choose a different active model in organization settings or clear it before editing these fields."
+                    )
+                );
+            }
         }
 
         model.DisplayName = request.DisplayName.Trim();

@@ -14,12 +14,13 @@ The `Model` -> litellm mapping lives in `services/embedding_service.py`; the
 """
 
 import re
+from uuid import UUID
 
 from psycopg import sql
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from common.schemas.model import Model
+from common.schemas.model import Model, ModelType
 
 HNSW_MAX_DIMENSIONS = 2000
 """Largest vector width pgvector's HNSW index supports for the `vector` type.
@@ -49,7 +50,13 @@ def _index_name(table_name: str, model: Model) -> str:
     Returns:
         An identifier-safe index name.
     """
-    slug = re.sub(r"[^a-z0-9]+", "_", model.id.lower()).strip("_")[:32]
+    try:
+        # A UUID has 32 hex digits; dropping the hyphens keeps every bit within
+        # the 32-character budget, so two ids differing only in their last hex
+        # digits never collapse to the same index name.
+        slug = UUID(model.id).hex
+    except (ValueError, AttributeError, TypeError):
+        slug = re.sub(r"[^a-z0-9]+", "_", str(model.id).lower()).strip("_")[:32]
     return f"ix_{table_name}_emb_{slug}_{model.embedding_dimension}"
 
 
@@ -102,6 +109,8 @@ async def drop_embedding_index(
             f"{model.identifier} has no embedding_dimension; it is not an "
             "embedding model and has no vectors to index"
         )
+    if ModelType.EMBEDDING not in model.type:
+        raise ValueError(f"{model.identifier} is not an embedding model")
     if model.embedding_dimension > HNSW_MAX_DIMENSIONS:
         raise ValueError(
             f"{model.identifier} is {model.embedding_dimension}-dimensional, above "
@@ -170,6 +179,8 @@ async def ensure_embedding_index(
             f"{model.identifier} has no embedding_dimension; it is not an "
             "embedding model and has no vectors to index"
         )
+    if ModelType.EMBEDDING not in model.type:
+        raise ValueError(f"{model.identifier} is not an embedding model")
     if model.embedding_dimension > HNSW_MAX_DIMENSIONS:
         raise ValueError(
             f"{model.identifier} is {model.embedding_dimension}-dimensional, above "

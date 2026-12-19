@@ -84,13 +84,13 @@ Two Compose files share one service definition:
 ## PostgreSQL image
 
 `docker/postgres/Dockerfile` builds `graph-platform/postgres-age-vector:latest` in two
-stages from the **official** `postgres:18.6-trixie` image. It compiles, from
+stages from the **official** `postgres:18.7-trixie` image. It compiles, from
 their official upstream sources:
 
-- **PostgreSQL 18.6** — `docker-library/postgres` (`postgres:18.6-trixie`).
+- **PostgreSQL 18.7** — `docker-library/postgres` (`postgres:18.7-trixie`).
 - **Apache AGE 1.8.0 for PG18** — `apache/age`, tag `PG18/v1.8.0-rc0`
   (release tarball pinned and SHA-256 verified).
-- **pgvector 0.8.6** — `pgvector/pgvector`, tag `v0.8.6` (pinned and SHA-256
+- **pgvector 1.0.0** — `pgvector/pgvector`, tag `v1.0.0` (pinned and SHA-256
   verified).
 
 The builder stage installs the toolchain (`build-essential`, `flex`, `bison`,
@@ -156,8 +156,8 @@ only source of truth for API resources and ingestion job state.
 
 ## Images and services
 
-- `docker/postgres/Dockerfile`: official PostgreSQL 18.6 with Apache AGE 1.8.0
-  and pgvector 0.8.6 compiled from their official sources.
+- `docker/postgres/Dockerfile`: official PostgreSQL 18.7 with Apache AGE 1.8.0
+  and pgvector 1.0.0 compiled from their official sources.
 - `Dockerfile.api`: .NET 10 SDK publish stage and ASP.NET 10 runtime. Compose runs the same
   image as the one-shot `api-migrations` service (`dotnet GraphPlatform.Api.dll --migrate`,
   migrate-and-exit) before the API starts, so a rollout halts on migration failure instead of
@@ -167,7 +167,7 @@ only source of truth for API resources and ingestion job state.
   never pull it. `data/volumes/storage` is shared with the API for object storage.
   Starting schema-init or Beat on its own requires `docker compose build
   ingestion-worker` first.
-- `redis`: Redis 8.2 LTS, used only for API read-model caching and worker invalidation;
+- `redis`: Redis 8.12, used only for API read-model caching and worker invalidation;
   its port is published on localhost for development.
 - `Dockerfile.agent-runtime`: buildable developer smoke-test image, not started
   by Compose because the agent package does not expose an HTTP server.

@@ -185,3 +185,63 @@ async def test_release_knowledge_base_requires_an_id():
 
     with pytest.raises(ValueError):
         await repository.release_knowledge_base("demo_graph", "")
+
+
+async def test_graph_name_is_sql_escaped_not_cypher_escaped():
+    class _Cursor:
+        async def execute(self, query):
+            self.query = query
+        async def fetchone(self):
+            return None
+    class _Conn:
+        cursor_obj = _Cursor()
+        def cursor(self):
+            return self.cursor_obj
+
+    connection = _Conn()
+    repository = AgeGraphRepository(connection)
+    await repository.graph_exists("x' OR true --")
+
+    assert "WHERE name = 'x'' OR true --';" in connection.cursor_obj.query
+    assert "x\\'" not in connection.cursor_obj.query
+
+
+async def test_cypher_body_with_dollar_quotes_uses_a_non_colliding_tag():
+    connection = _RecordingConnection()
+    repository = AgeGraphRepository(connection)
+    query = await repository.merge_node(
+        "demo_graph", "Driver", {"id": "d1", "note": "costs $$5"}
+    )
+    assert "SELECT * FROM cypher('demo_graph', $age$" in query
+    assert "RETURN n$age$)" in query
+    assert "costs $$5" in query
+
+
+async def test_parse_agtype_strips_numeric_and_edge_annotations():
+    raw = (
+        '{"id": 1, "start_id": 2, "end_id": 3, "label": "X", '
+        '"properties": {"price": 1.5::numeric, "s": "a::vertex"}}::edge'
+    )
+    parsed = AgeGraphRepository._parse_agtype(raw)
+    assert parsed["properties"] == {"price": 1.5, "s": "a::vertex"}
+    assert AgeGraphRepository._parse_agtype("2.5::numeric") == 2.5
+
+
+async def test_nested_map_values_render_as_cypher_maps():
+    literal = AgeGraphRepository._age_literal({"k": [1, {"nested": "v"}]})
+    assert literal == "{k: [1, {nested: 'v'}]}"
+
+
+async def test_update_methods_ignore_claims_and_empty_updates_are_valid_cypher():
+    connection = _RecordingConnection()
+    repository = AgeGraphRepository(connection)
+    empty_node = await repository.update_node("demo_graph", "d1", {})
+    empty_rel = await repository.update_relationship("demo_graph", "a", "b", "KNOWS", {})
+    assert "SET n +=" not in empty_node
+    assert "SET r +=" not in empty_rel
+
+    claimed = await repository.update_node(
+        "demo_graph", "d1", {"knowledge_base_ids": ["forged"], "name": "Max"}
+    )
+    assert "forged" not in claimed
+    assert "SET n +=  {name: 'Max'}" in claimed

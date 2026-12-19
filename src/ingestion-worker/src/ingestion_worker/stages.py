@@ -35,6 +35,7 @@ from ingestion_worker.ingestion.payload import (
     to_knowledge_base,
     to_node_embedding_records,
     to_schema_registry_records,
+    validate_envelopes,
 )
 from ingestion_worker.job_store import (
     FILE_TERMINAL_STATUSES,
@@ -54,6 +55,7 @@ EXTRACT_ENTITIES_TASK_NAME = "ingestion_worker.tasks.extract_entities"
 CONSTRUCT_GRAPH_TASK_NAME = "ingestion_worker.tasks.construct_graph"
 EMBED_NODES_TASK_NAME = "ingestion_worker.tasks.embed_nodes"
 UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME = "ingestion_worker.tasks.unpublish_knowledge_base"
+RUN_CLEANUP_JOB_TASK_NAME = "ingestion_worker.tasks.run_cleanup_job"
 
 _ENTRY_TASK_NAMES = {
     JOB_KIND_PUBLISH: EXTRACT_ONTOLOGY_TASK_NAME,
@@ -98,15 +100,23 @@ async def extract_ontology(
     if job is None:
         return
 
-    from ingestion_worker.config import embedding_model_for_job
+    from ingestion_worker.config import resolve_embedding_model_for_job
 
     # Fail before fanning out: later stages need the organization's model.
-    embedding_model_for_job(job.embedding_model_id)
+    await resolve_embedding_model_for_job(session, job)
 
     logger.info("extract_ontology stub running for job %s", job_id)
 
     files = await store.list_files(job_id)
     pending = [f for f in files if f.status not in FILE_TERMINAL_STATUSES]
+    if not pending:
+        # Nothing to fan out (empty job or all file rows already terminal):
+        # advance the guarded fan-in so construct_graph still runs/recovers.
+        claimed = await store.claim_graph_dispatch(job_id)
+        await session.commit()
+        if claimed:
+            publish(CONSTRUCT_GRAPH_TASK_NAME, [job_id])
+        return
     await session.commit()
 
     for file_row in pending:
@@ -143,7 +153,7 @@ async def extract_entities(
         "extract_entities stub running for job %s file %s", job_id, file_row_id
     )
 
-    transitioned = await store.complete_file(file_row_id)
+    transitioned = await store.complete_file(file_row_id, job_id=job_id)
     if transitioned:
         await store.record_file_done(job_id)
     claimed = await store.claim_graph_dispatch(job_id)
@@ -155,7 +165,26 @@ async def extract_entities(
         )
 
     if claimed:
-        publish(CONSTRUCT_GRAPH_TASK_NAME, [job_id])
+        try:
+            publish(CONSTRUCT_GRAPH_TASK_NAME, [job_id])
+        except Exception:
+            # The claim was committed before the broker publish; release it so
+            # Celery's retry can re-claim and publish rather than stalling until
+            # the reconciler's stale-job timeout.
+            try:
+                await store.clear_graph_dispatch(job_id)
+                await session.commit()
+            except Exception:  # noqa: BLE001 - preserve the publish failure
+                try:
+                    await session.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.warning(
+                    "could not release graph dispatch claim for job %s after publish failure",
+                    job_id,
+                    exc_info=True,
+                )
+            raise
 
 
 async def _load_envelopes(store: IndexJobStore, storage, job: IndexJobRow) -> list[UploadedKbFile]:
@@ -175,7 +204,10 @@ async def _load_envelopes(store: IndexJobStore, storage, job: IndexJobRow) -> li
                 f"file {file_row.file_id!r} for job {job.id!r} has no stored object"
             )
         raw = await storage.read_bytes(key)
-        envelopes.append(parse_uploaded_file(raw))
+        envelopes.append(
+            parse_uploaded_file(raw, allow_cross_file_references=True)
+        )
+    validate_envelopes(envelopes)
     return envelopes
 
 
@@ -185,7 +217,7 @@ async def construct_graph(
     """Merge pre-extracted nodes/relationships and upsert the temp schema block."""
     from common.services.knowledge_base_service import KnowledgeBaseService
 
-    from ingestion_worker.config import embedding_model_for_job
+    from ingestion_worker.config import resolve_embedding_model_for_job
     from ingestion_worker.ingestion.graph import merge_knowledge_base
     from ingestion_worker.ingestion.writer import upsert_schema_registry
 
@@ -200,13 +232,25 @@ async def construct_graph(
 
     logger.info("construct_graph running for job %s", job_id)
     try:
-        model = embedding_model_for_job(job.embedding_model_id)
+        model = await resolve_embedding_model_for_job(session, job)
         envelopes = await _load_envelopes(store, storage, job)
 
         kb_record = await store.read_knowledge_base(job.knowledge_base_id)
         kb_name = kb_record.name if kb_record is not None else job.knowledge_base_id
 
-        await KnowledgeBaseService(repository).create_graph(job.graph_name)
+        # A failed earlier publish is editable and republishable; release any
+        # previous claims/side-table rows first so removed nodes, edges, schema
+        # labels or embeddings from that attempt cannot linger alongside the new
+        # payload (the operation is idempotent and also tolerates a missing graph).
+        service = KnowledgeBaseService(repository)
+        await service.delete_knowledge_base(
+            session,
+            job.knowledge_base_id,
+            job.graph_name,
+            job.organization_id,
+        )
+        await service.create_graph(job.graph_name)
+        knowledge_bases = []
         for envelope in envelopes:
             if envelope.id and envelope.id != job.knowledge_base_id:
                 logger.warning(
@@ -215,8 +259,38 @@ async def construct_graph(
                     envelope.id,
                     job.knowledge_base_id,
                 )
-            knowledge_base = to_knowledge_base(envelope, job.knowledge_base_id, kb_name)
-            await merge_knowledge_base(repository, knowledge_base, job.graph_name)
+            knowledge_bases.append(
+                to_knowledge_base(envelope, job.knowledge_base_id, kb_name)
+            )
+        # Merge every node before any relationship so an edge in one uploaded
+        # file can reference a node declared in another regardless of file order,
+        # and collapse duplicate node ids deterministically (first envelope wins
+        # under the stable envelope order).
+        nodes = []
+        seen_node_ids: set[str] = set()
+        for kb in knowledge_bases:
+            for node in kb.nodes:
+                if node.id is not None and node.id in seen_node_ids:
+                    continue
+                if node.id is not None:
+                    seen_node_ids.add(node.id)
+                nodes.append(node)
+        relationships = [
+            relationship for kb in knowledge_bases for relationship in kb.relationships
+        ]
+        if nodes or relationships:
+            from common.schemas.knowledge_base import KnowledgeBase
+
+            await merge_knowledge_base(
+                repository,
+                KnowledgeBase(
+                    id=job.knowledge_base_id,
+                    name=kb_name,
+                    nodes=nodes,
+                    relationships=relationships,
+                ),
+                job.graph_name,
+            )
 
         schema_records = []
         for envelope in envelopes:
@@ -247,7 +321,7 @@ async def embed_nodes(
     a redelivered batch neither re-completes the job nor re-publishes the
     knowledge base's state.
     """
-    from ingestion_worker.config import embedding_model_for_job
+    from ingestion_worker.config import resolve_embedding_model_for_job
     from ingestion_worker.ingestion.writer import upsert_node_embeddings
 
     store = IndexJobStore(session)
@@ -259,7 +333,7 @@ async def embed_nodes(
 
     logger.info("embed_nodes running for job %s batch %s", job_id, batch_id)
     try:
-        model = embedding_model_for_job(job.embedding_model_id)
+        model = await resolve_embedding_model_for_job(session, job)
         envelopes = await _load_envelopes(store, storage, job)
         records = []
         for envelope in envelopes:
@@ -333,16 +407,86 @@ async def unpublish_knowledge_base(
         )
 
 
+async def run_cleanup_job(
+    session, publish, cleanup_id: str, *, cache=None, repository=None, storage=None
+) -> None:
+    """Process one API-initiated graph/side-table cleanup outbox row.
+
+    The API rows are already deleted (the cleanup row is deliberately FK-free),
+    so this releases a deleted Knowledge Base's graph claim or drops the whole
+    organization graph, then clears the matching Python-owned side-table rows.
+    """
+    from common.services.knowledge_base_service import KnowledgeBaseService
+
+    from ingestion_worker.cleanup_store import (
+        CLEANUP_KIND_KNOWLEDGE_BASE,
+        CLEANUP_KIND_ORGANIZATION,
+        CLEANUP_RUNNING,
+        CleanupJobStore,
+    )
+
+    store = CleanupJobStore(session)
+    job = await store.get_job(cleanup_id)
+    if job is None or job.status != CLEANUP_RUNNING:
+        logger.info(
+            "run_cleanup_job: cleanup %s missing or not running; skipping",
+            cleanup_id,
+        )
+        return
+    if repository is None:
+        raise ValueError("run_cleanup_job requires a graph repository")
+
+    logger.info(
+        "run_cleanup_job running for cleanup %s kind %s graph %s",
+        cleanup_id,
+        job.kind,
+        job.graph_name,
+    )
+    try:
+        service = KnowledgeBaseService(repository)
+        if job.kind == CLEANUP_KIND_KNOWLEDGE_BASE:
+            if not job.knowledge_base_id:
+                raise ValueError(
+                    "knowledge_base cleanup job has no knowledge_base_id"
+                )
+            await service.delete_knowledge_base(
+                session,
+                job.knowledge_base_id,
+                job.graph_name,
+                job.organization_id,
+            )
+        elif job.kind == CLEANUP_KIND_ORGANIZATION:
+            await service.delete_graph(
+                session, job.graph_name, job.organization_id
+            )
+        else:
+            raise ValueError(f"unknown cleanup job kind {job.kind!r}")
+        await store.mark_completed(cleanup_id)
+        await session.commit()
+    except Exception:
+        try:
+            await session.rollback()
+        except Exception:  # noqa: BLE001 - rollback is best-effort before re-raise
+            logger.debug(
+                "run_cleanup_job rollback failed for cleanup %s",
+                cleanup_id,
+                exc_info=True,
+            )
+        raise
+
+
 __all__ = [
     "extract_ontology",
     "extract_entities",
     "construct_graph",
     "embed_nodes",
     "unpublish_knowledge_base",
+    "run_cleanup_job",
     "entry_task_name",
     "EXTRACT_ONTOLOGY_TASK_NAME",
     "EXTRACT_ENTITIES_TASK_NAME",
     "CONSTRUCT_GRAPH_TASK_NAME",
     "EMBED_NODES_TASK_NAME",
     "UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME",
+    "RUN_CLEANUP_JOB_TASK_NAME",
 ]

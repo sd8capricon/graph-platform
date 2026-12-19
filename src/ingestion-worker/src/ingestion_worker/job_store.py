@@ -157,13 +157,64 @@ class IndexJobStore:
         )
         return result.rowcount > 0
 
-    async def mark_job_failed(self, job_id: str, error: str) -> None:
-        """Mark a job failed with a durable error message."""
-        await self.session.execute(
+    async def mark_job_failed(
+        self, job_id: str, error: str, *, failed_files_added: int = 0
+    ) -> bool:
+        """Mark a queued/running job failed with a durable error message.
+
+        Guarded like the other transitions: a stale task's `on_failure` must not
+        clobber a job that already completed, was cancelled, or failed earlier.
+        Returns True when this call performed the transition.
+        """
+        result = await self.session.execute(
             update(IndexJob)
-            .where(IndexJob.id == job_id)
-            .values(status=JOB_FAILED, error=error, completed_at=_now())
+            .where(
+                IndexJob.id == job_id,
+                IndexJob.status.in_((JOB_QUEUED, JOB_RUNNING)),
+            )
+            .values(
+                status=JOB_FAILED,
+                error=error,
+                failed_files=IndexJob.failed_files + failed_files_added,
+                completed_at=_now(),
+            )
         )
+        return result.rowcount > 0
+
+    async def fail_job_files(self, job_id: str, error: str) -> int:
+        """Mark a failed job's non-failed file rows failed, incrementing attempts."""
+        result = await self.session.execute(
+            update(IndexFile)
+            .where(
+                IndexFile.index_job_id == job_id,
+                IndexFile.status != FILE_FAILED,
+            )
+            .values(
+                status=FILE_FAILED,
+                error=error,
+                attempts=IndexFile.attempts + 1,
+                completed_at=_now(),
+            )
+        )
+        return result.rowcount
+
+    async def clear_graph_dispatch(self, job_id: str) -> bool:
+        """Release a graph-dispatch claim after its publish failed.
+
+        Guarded to a running job still holding the flag so a stale failure cannot
+        rewind a terminal job. The next retry/delivery then re-claims and
+        republishes rather than waiting for the reconciler.
+        """
+        result = await self.session.execute(
+            update(IndexJob)
+            .where(
+                IndexJob.id == job_id,
+                IndexJob.status == JOB_RUNNING,
+                IndexJob.graph_dispatched.is_(True),
+            )
+            .values(graph_dispatched=False)
+        )
+        return result.rowcount > 0
 
     async def get_job(self, job_id: str) -> IndexJobRow | None:
         """Fetch one job by id, or None when it does not exist."""
@@ -273,19 +324,26 @@ class IndexJobStore:
             for row in rows
         ]
 
-    async def complete_file(self, file_row_id: str) -> bool:
+    async def complete_file(
+        self, file_row_id: str, job_id: str | None = None
+    ) -> bool:
         """Move a file row to `extracted`, guarded on its current status.
 
-        Only a `pending`/`extracting` row transitions. Returns True when *this*
+        Only a `pending`/`extracting` row transitions. When `job_id` is given the
+        row must also belong to that job, so a misrouted `(job_id, file_row_id)`
+        message cannot corrupt another job's file row. Returns True when *this*
         call performed the transition, so a redelivered `extract_entities` can
         tell whether it should also count itself toward the fan-in.
         """
+        conditions = [
+            IndexFile.id == file_row_id,
+            IndexFile.status.in_((FILE_PENDING, FILE_EXTRACTING)),
+        ]
+        if job_id is not None:
+            conditions.append(IndexFile.index_job_id == job_id)
         result = await self.session.execute(
             update(IndexFile)
-            .where(
-                IndexFile.id == file_row_id,
-                IndexFile.status.in_((FILE_PENDING, FILE_EXTRACTING)),
-            )
+            .where(*conditions)
             .values(status=FILE_EXTRACTED, completed_at=_now())
         )
         return result.rowcount > 0

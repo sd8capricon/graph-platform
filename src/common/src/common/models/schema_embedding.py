@@ -1,7 +1,7 @@
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import JSON, ForeignKey, String
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 
 from common.database.indexes import (
     drop_embedding_index,
@@ -76,10 +76,6 @@ class SchemaEmbedding(Base):
     embedding: Mapped[list[float] | None] = mapped_column(
         Vector().with_variant(JSON, "sqlite"),
         nullable=True,
-    )
-
-    graph_registry: Mapped["GraphSchemaRegistry"] = relationship(  # noqa: F821
-        back_populates="embedding_row"
     )
 
     @classmethod

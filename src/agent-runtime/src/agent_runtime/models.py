@@ -1,4 +1,6 @@
-from pydantic import BaseModel
+from typing import Any
+
+from pydantic import BaseModel, Field
 
 
 class NodeRef(BaseModel):
@@ -28,4 +30,18 @@ class NodeRef(BaseModel):
     label: str
 
 
-__all__ = ["NodeRef"]
+class NodeInstanceRef(BaseModel):
+    """A reference to one concrete graph node, never auto-generating an ``id``.
+
+    Like :class:`NodeRef`, an omitted or blank ``id`` must stay visible to the
+    tool so it can reject the call rather than invent a random UUID that matches
+    no node in the graph. ``properties`` is optional context from the caller and
+    is echoed back by ``get_node_neighbours``.
+    """
+
+    id: str | None = None
+    label: str
+    properties: dict[str, Any] = Field(default_factory=dict)
+
+
+__all__ = ["NodeRef", "NodeInstanceRef"]

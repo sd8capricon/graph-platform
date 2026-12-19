@@ -55,14 +55,26 @@ async def reconcile_stale_jobs(
 
     for job_id, kind, graph_dispatched in stale:
         publish(job_id, kind, graph_dispatched)
-    return [job_id for job_id, _, _ in stale]
+
+    from ingestion_worker.cleanup_store import CleanupJobStore
+
+    stale_cleanups = await CleanupJobStore(session).find_stale_running_jobs(
+        cutoff, limit
+    )
+    for cleanup_id in stale_cleanups:
+        publish(cleanup_id, "cleanup", False)
+    return [job_id for job_id, _, _ in stale] + stale_cleanups
 
 
 def _publish(job_id: str, kind: str, graph_dispatched: bool) -> None:
     from ingestion_worker.job_store import JOB_KIND_PUBLISH
     from ingestion_worker.stages import CONSTRUCT_GRAPH_TASK_NAME, entry_task_name
 
-    if kind == JOB_KIND_PUBLISH and graph_dispatched:
+    if kind == "cleanup":
+        from ingestion_worker.tasks import RUN_CLEANUP_JOB_TASK_NAME
+
+        app.send_task(RUN_CLEANUP_JOB_TASK_NAME, args=[job_id])
+    elif kind == JOB_KIND_PUBLISH and graph_dispatched:
         app.send_task(CONSTRUCT_GRAPH_TASK_NAME, args=[job_id])
     else:
         app.send_task(entry_task_name(kind), args=[job_id])

@@ -45,7 +45,7 @@ async def test_ensure_embedding_index_builds_a_partial_expression_index():
 
     assert statement == (
         'CREATE INDEX IF NOT EXISTS '
-        '"ix_node_embedding_emb_3f9a1b2c_8d4e_4f1a_9c3b_7e2d5a6f_768" '
+        '"ix_node_embedding_emb_3f9a1b2c8d4e4f1a9c3b7e2d5a6f8b91_768" '
         'ON "node_embedding" '
         "USING hnsw ((embedding::vector(768)) vector_cosine_ops) "
         "WHERE embedding_model_id = '3f9a1b2c-8d4e-4f1a-9c3b-7e2d5a6f8b91'"
@@ -72,8 +72,8 @@ async def test_ensure_embedding_index_is_idempotent_and_scoped_per_model():
 
     names = [s.split('"')[1] for s in session.statements]
     assert names == [
-        "ix_node_embedding_emb_3f9a1b2c_8d4e_4f1a_9c3b_7e2d5a6f_768",
-        "ix_node_embedding_emb_9a2b3c4d_5e6f_4a1b_8c2d_1e2f3a4b_1536",
+        "ix_node_embedding_emb_3f9a1b2c8d4e4f1a9c3b7e2d5a6f8b91_768",
+        "ix_node_embedding_emb_9a2b3c4d5e6f4a1b8c2d1e2f3a4b5c6d_1536",
     ]
     # Re-running is safe: the DDL carries IF NOT EXISTS rather than being guarded
     # by a catalog lookup in Python.
@@ -123,6 +123,19 @@ async def test_ensure_embedding_index_keeps_index_name_within_postgres_identifie
     assert len(name) <= 63
 
 
+async def test_index_names_do_not_collide_for_ids_differing_only_in_their_tail():
+    session = _RecordingSession()
+    first = _embedding_model(id="123e4567-e89b-12d3-a456-426614174000")
+    second = _embedding_model(id="123e4567-e89b-12d3-a456-426614174001")
+
+    await ensure_embedding_index(session, "schema_embedding", first)
+    await ensure_embedding_index(session, "schema_embedding", second)
+
+    names = [statement.split('"')[1] for statement in session.statements]
+    assert len(set(names)) == 2
+    assert all(len(name) <= 63 for name in names)
+
+
 async def test_ensure_embedding_index_rejects_a_model_too_wide_for_hnsw():
     # e.g. OpenAI text-embedding-3-large (3072). Such a model still works - its
     # searches just fall back to a sequential scan - so this must fail loudly at
@@ -169,8 +182,8 @@ async def test_drop_embedding_index_matches_the_index_ensure_would_create():
     drop = await drop_embedding_index(session, "node_embedding", model)
 
     names = [s.split('"')[1] for s in session.statements]
-    assert names == ["ix_node_embedding_emb_3f9a1b2c_8d4e_4f1a_9c3b_7e2d5a6f_768"]
-    assert drop == 'DROP INDEX IF EXISTS "ix_node_embedding_emb_3f9a1b2c_8d4e_4f1a_9c3b_7e2d5a6f_768"'
+    assert names == ["ix_node_embedding_emb_3f9a1b2c8d4e4f1a9c3b7e2d5a6f8b91_768"]
+    assert drop == 'DROP INDEX IF EXISTS "ix_node_embedding_emb_3f9a1b2c8d4e4f1a9c3b7e2d5a6f8b91_768"'
     # The name matches a fresh ensure_embedding_index() for the same model, so a
     # round-trip hits the same physical index.
     ensure_names = []
@@ -204,9 +217,9 @@ async def test_drop_embedding_index_is_safe_to_repeat_and_scoped_per_model():
 
     names = [s.split('"')[1] for s in session.statements]
     assert names == [
-        "ix_node_embedding_emb_3f9a1b2c_8d4e_4f1a_9c3b_7e2d5a6f_768",
-        "ix_node_embedding_emb_3f9a1b2c_8d4e_4f1a_9c3b_7e2d5a6f_768",
-        "ix_node_embedding_emb_9a2b3c4d_5e6f_4a1b_8c2d_1e2f3a4b_1536",
+        "ix_node_embedding_emb_3f9a1b2c8d4e4f1a9c3b7e2d5a6f8b91_768",
+        "ix_node_embedding_emb_3f9a1b2c8d4e4f1a9c3b7e2d5a6f8b91_768",
+        "ix_node_embedding_emb_9a2b3c4d5e6f4a1b8c2d1e2f3a4b5c6d_1536",
     ]
     assert all("DROP INDEX IF EXISTS" in s for s in session.statements)
 

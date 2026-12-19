@@ -16,7 +16,7 @@ export function SecretInput({ className, ...props }: SecretInputProps) {
       <Input
         {...props}
         type={visible ? 'text' : 'password'}
-        autoComplete="off"
+        autoComplete={props.autoComplete ?? 'off'}
         spellCheck={false}
         className={cn('pr-10', className)}
       />

@@ -25,8 +25,8 @@ class RedisSettings(BaseModel):
         if isinstance(data, dict) and "connection_string_env" in data:
             data = dict(data)
             env_name = data.pop("connection_string_env")
-            if env_name:
-                data.setdefault("connection_string", os.environ.get(env_name))
+            if env_name and data.get("connection_string") is None:
+                data["connection_string"] = os.environ.get(env_name)
         return data
 
     @property

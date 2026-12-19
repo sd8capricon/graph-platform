@@ -172,3 +172,34 @@ def test_reconciler_redelivers_the_right_task_per_kind(monkeypatch):
         (CONSTRUCT_GRAPH_TASK_NAME, ["job-2"]),
         (UNPUBLISH_KNOWLEDGE_BASE_TASK_NAME, ["job-3"]),
     ]
+
+
+async def test_reconcile_republishes_stale_cleanup_jobs():
+    from ingestion_worker.models.cleanup_job import CleanupJob
+    from sqlalchemy import insert
+
+    engine = await _engine()
+    now = datetime.now(UTC)
+    async with AsyncSession(engine) as session:
+        await session.execute(
+            insert(CleanupJob).values(
+                id="stale-cleanup",
+                organization_id="org-1",
+                knowledge_base_id=None,
+                graph_name="demo_graph",
+                kind="organization",
+                status="running",
+                created_at=now - timedelta(seconds=1000),
+                started_at=now - timedelta(seconds=1000),
+            )
+        )
+        await session.commit()
+
+        published: list[tuple[str, str, bool]] = []
+        ids = await reconcile_stale_jobs(
+            session, _recorder(published), stale_after_seconds=900
+        )
+        assert ids == ["stale-cleanup"]
+        assert published == [("stale-cleanup", "cleanup", False)]
+
+    await engine.dispose()
